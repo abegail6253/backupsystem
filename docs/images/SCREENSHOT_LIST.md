@@ -31,7 +31,6 @@
 | 16 | `16-file-search.png` | The **🔍 ファイル検索** tab **with search results showing** (not an empty form). | 📋 History → 🔍 File Search tab → search for a filename you know exists. |
 | 17 | `17-logs-window.png` | The log viewer window with log lines visible. | Main window → 📜 Logs. |
 | 18 | `18-admin-logs-tab.png` | The Logs tab, showing the 🔄 / 🗑 / 💾 buttons. | 🔧 Admin → ログ tab. |
-| 19 | `19-restore-dialog.png` | The restore dialog with the list of restorable backups (dates) visible. | Main window card → More ▾ → ↩ 復元. **Cancel** without restoring. |
 | 20 | `20-tray-menu.png` | The tray icon right-click menu, open. Include a bit of the taskbar for context — this is the one shot where a partial-desktop capture is correct. | Right-click the tray icon near the clock. |
 
 ## Notes on specific shots

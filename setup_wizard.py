@@ -6,7 +6,7 @@ Run this once on any PC to get BackupSys ready:
     python setup_wizard.py
 
 What it does:
-  1. Checks Python version (needs 3.8+)
+  1. Checks Python version (needs 3.11+, same as pyproject.toml)
   2. Installs all required packages from requirements_desktop.txt
   3. Creates a blank .env file (for secure credential storage)
   4. Creates a starter config.json if none exists
@@ -48,8 +48,11 @@ HDR = lambda t: print(f"\n{'─'*60}\n  {t}\n{'─'*60}")
 # ── Step 1: Python version ────────────────────────────────────────────────────
 def check_python():
     HDR("Step 1 — Python version")
-    if sys.version_info < (3, 8):
-        ERR(f"Python 3.8+ required. You have {sys.version.split()[0]}.")
+    # Must match requires-python in pyproject.toml: the code base uses 3.10+
+    # syntax (``str | None`` annotations) and 3.11 stdlib features, so an older
+    # interpreter passed this check and then crashed on import.
+    if sys.version_info < (3, 11):
+        ERR(f"Python 3.11+ required. You have {sys.version.split()[0]}.")
         ERR("Download: https://www.python.org/downloads/")
         sys.exit(1)
     OK(f"Python {sys.version.split()[0]}")
@@ -64,9 +67,15 @@ def install_packages():
         ERR("Make sure setup_wizard.py is in the same folder as the project files.")
         sys.exit(1)
 
-    INF("Running: pip install -r requirements_desktop.txt --user")
+    # "--user" is an ERROR inside a virtual environment ("User site-packages
+    # are not visible in this virtualenv"), so only use it for a system Python.
+    in_venv = sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+    cmd = [sys.executable, "-m", "pip", "install", "-r", str(req_file)]
+    if not in_venv:
+        cmd.append("--user")
+    INF("Running: " + " ".join(["pip", *cmd[3:]]))
     result = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-r", str(req_file), "--user"],
+        cmd,
         capture_output=False,   # show live pip output so user can see progress
     )
     if result.returncode != 0:
@@ -171,7 +180,6 @@ def create_config():
         },
         "dest_ftp": {"host": "", "port": 21, "username": "", "use_tls": True},
         "dest_https": {"url": "", "token": "", "verify_ssl": True},
-        "dest_webdav": {"url": "", "username": "", "webdav_root": "", "remote_path": "", "verify_ssl": True},
         "dest_rclone": {"remote": "", "path": "/backups"},
         "default_exclude_patterns": [
             ".git", ".gitignore", "__pycache__", "node_modules",
@@ -230,7 +238,7 @@ def verify_install():
     HDR("Step 6 — Verifying install")
 
     checks = [
-        ("PyQt5",         "PyQt5"),
+        ("PyQt6",         "PyQt6"),
         ("watchdog",      "watchdog"),
         ("cryptography",  "cryptography"),
         ("paramiko",      "paramiko"),

@@ -1,6 +1,6 @@
 # BackupSys
 
-A Windows desktop backup system with a PyQt6 tray app, incremental backups, encryption, compression, and multi-destination support (local, SFTP, FTP/FTPS, SMB/CIFS, HTTPS API, WebDAV/Nextcloud/ownCloud, Google Drive, and rclone).
+A Windows desktop backup system with a PyQt6 tray app, incremental backups, encryption, compression, and multi-destination support (local, SFTP, FTP/FTPS, SMB/CIFS, HTTPS API, Google Drive, and rclone).
 
 ---
 
@@ -46,10 +46,10 @@ Output: `dist/BackupSystem/BackupSystem.exe` — copy the entire `dist/BackupSys
 | File | Purpose |
 |------|---------|
 | `desktop_app.py` | PyQt6 tray app — UI, scheduler, backup worker threads |
-| `backup_engine.py` | Core backup logic — snapshot, diff, copy, encrypt, compress, restore, validate |
+| `backup_engine.py` | Core backup logic — snapshot, diff, copy, encrypt, compress, and validate |
 | `config_manager.py` | Load/save `config.json`, watch CRUD, snapshot & queue persistence |
 | `watcher.py` | File-system watching via watchdog (polling fallback for network shares) |
-| `transport_utils.py` | Remote upload helpers — SFTP, FTP/FTPS, SMB, HTTPS, WebDAV/Nextcloud/ownCloud, rclone; upload + download for all destinations |
+| `transport_utils.py` | Remote upload helpers — SFTP, FTP/FTPS, SMB, HTTPS, rclone; upload + download for all destinations |
 | `notification_utils.py` | Email (SMTP/STARTTLS/SSL) and webhook notification helpers |
 | `credential_store.py` | OS keyring wrapper for SFTP/FTP/SMB/SMTP passwords (falls back to config.json) |
 | `integrity_scheduler.py` | Weekly background backup integrity checker |
@@ -73,7 +73,7 @@ Key global settings:
 | Key | Default | Description |
 |-----|---------|-------------|
 | `destination` | `./backups` | Local path where backup folders are written |
-| `dest_type` | `local` | `local`, `sftp`, `ftp`, `ftps`, `smb`, `https`, `webdav`, `rclone`, `cloud` (Google Drive) |
+| `dest_type` | `local` | `local`, `sftp`, `ftp`, `ftps`, `smb`, `https`, `rclone`, `cloud` (Google Drive) |
 | `auto_backup` | `false` | Enable timed automatic backups |
 | `interval_min` | `30` | Minutes between auto-backups |
 | `retention_days` | `30` | Delete backups older than N days |
@@ -85,6 +85,7 @@ Key global settings:
 | `backup_window_start` | `""` | Earliest time (HH:MM) that auto-backups may run. Leave blank to disable the window restriction. |
 | `backup_window_end` | `""` | Latest time (HH:MM) that auto-backups may run. Backups that start within the window may complete past it. Both `backup_window_start` and `backup_window_end` must be set to enable windowing. Configurable in **Settings → General → Backup window**. |
 | `force_full_interval_days` | `0` | Force a full (non-incremental) backup every N days across all watches. `0` = disabled. Per-watch overrides take priority — see per-watch fields below. |
+| `full_scan_interval_hours` | `24` | Safety net for real-time watching. Auto backups normally check only the files the watcher reported; if a change was never reported (e.g. a dropped network-share notification) it would be missed indefinitely. Every N hours — and once after each app or watch start — the next backup scans the whole source instead. Only the *scan* is complete: unchanged files are not copied again (unlike `force_full_interval_days`). `0` = disabled. |
 
 #### Compression levels
 
@@ -163,40 +164,7 @@ Configure under `dest_sftp`, `dest_ftp`, `dest_smb`, or `dest_https` in `config.
 ```
 
 
-**WebDAV / Nextcloud / ownCloud**
-```json
-"dest_webdav": {
-  "url": "https://nextcloud.example.com",
-  "username": "user",
-  "webdav_root": "/remote.php/dav/files/user/",
-  "remote_path": "/backups",
-  "verify_ssl": true
-}
-```
-
 Store the password via the Settings UI (saved to OS keyring) — never paste it in `config.json`.
-
-> **Nextcloud DAV root:** `/remote.php/dav/files/<USERNAME>/`  
-> **ownCloud DAV root:** `/remote.php/webdav/`  
-> **OneDrive DAV root:** `https://d.docs.live.net/<CID>/` where CID is your OneDrive CID (visible at onedrive.live.com)  
-> **Plain WebDAV:** leave `webdav_root` empty.
-
-Example OneDrive config:
-```json
-"dest_webdav": {
-  "url": "https://d.docs.live.net/1234567890abcdef",
-  "username": "user@example.com",
-  "webdav_root": "",
-  "remote_path": "/backups",
-  "verify_ssl": true
-}
-```
-
-Install `webdavclient3` for the best Nextcloud compatibility:
-```bash
-pip install webdavclient3
-```
-Without it, BackupSys falls back to the built-in `urllib` client automatically.
 
 All remote destinations support live connection testing via the Settings UI "Test Connection" buttons.
 
@@ -368,12 +336,6 @@ python backupsys_cli.py history --limit 20
 python backupsys_cli.py validate --watch "My Documents"
 python backupsys_cli.py validate --all
 
-# Restore the latest backup to a folder
-python backupsys_cli.py restore --watch "My Documents" --target C:\Restored
-python backupsys_cli.py restore --watch "My Documents" --target C:\Restored --backup-id bk_abc123
-python backupsys_cli.py restore --watch "My Documents" --target C:\Restored --full-chain
-python backupsys_cli.py restore --watch "My Documents" --target C:\Restored --no-overwrite
-
 # Generate a new encryption key
 python backupsys_cli.py keygen
 
@@ -390,7 +352,7 @@ python backupsys_cli.py dry-run --watch "My Documents"
 python backupsys_cli.py dry-run --all --verbose
 ```
 
-All destination types (SFTP, FTP, HTTPS, WebDAV, Google Drive) are supported via the same `config.json` the GUI uses.
+All destination types (SFTP, FTP, HTTPS, Google Drive) are supported via the same `config.json` the GUI uses.
 
 ### Per-watch advanced fields (set via Settings → Edit Watch)
 
@@ -458,10 +420,6 @@ python -c "from backup_engine import generate_encryption_key; print(generate_enc
 
 ---
 
-## Restore
-
-From the backup history UI, select a backup and click **Restore**. For incremental backups, use **Restore Full Chain** to replay all snapshots in order up to a chosen point in time.
-
 ## Running Tests
 
 ```bash
@@ -494,6 +452,22 @@ The variable accepts a comma-separated list; only the exact origins listed will 
 
 The `X-BackupSys-Signature` header authenticates the request body using HMAC-SHA256. Every request must also include an `X-BackupSys-Timestamp` header (Unix epoch float); the server rejects requests whose timestamp deviates from server time by more than ±60 seconds, limiting the replay window to that narrow gap.
 
+**Signature v2 (current).** The v1 signature covers only the body, so someone who captured one signed request could replay it later by changing the timestamp header. v2 closes that:
+
+```
+X-BackupSys-Timestamp:         <unix epoch float, sent as text>
+X-BackupSys-Signature-Version: 2
+X-BackupSys-Signature:         HMAC-SHA256(key, timestamp + "\n" + METHOD + "\n" + target + "\n" + body).hex()
+```
+
+- `timestamp` is the exact header text; `METHOD` is upper-case; `target` is the URL path as sent (for example `/v1/backup/event`), followed by `?` and the raw query string when there is one.
+- A signature is accepted **once** inside the ±60 s window. Used signatures are stored in the `seen_signatures` SQLite table (not in memory, because gunicorn runs several workers) and pruned when they can no longer be replayed. **Sign every attempt afresh, including retries** - resending identical headers is rejected as a replay.
+- If the store cannot be written the server answers `503` rather than skipping the check.
+- `backupsys_api.sign_request_v2(key, method, target, body)` returns the three headers and is the reference implementation for clients.
+- If the API sits behind a proxy that rewrites the path (a prefix stripped, say), the client must sign the path the API itself receives.
+
+**Rollout (`BACKUPSYS_ALLOW_LEGACY_SIGS`).** Clients that do not send the version header are verified with the old v1 scheme, and every such request logs a warning. This is on by default so installed clients keep working. **Until you set `BACKUPSYS_ALLOW_LEGACY_SIGS=0` the replay fix does nothing**, because an attacker can simply replay a captured request as v1. Once no v1 warnings appear in the log, turn it off. v1 requests are not de-duplicated (their signature does not change, and an empty `/ping` legitimately repeats).
+
 > ⚠️ **Public-endpoint warning:** if you deploy `backupsys_api.py` on a publicly reachable host (Railway, Render, Fly.io, a VPS, etc.) you **must** treat replay protection as an active concern, not a theoretical one. Any request logged in transit — by a proxy, CDN, or load balancer — can be re-submitted verbatim by anyone who reads those logs.
 
 **Threat model:** for a private backup tool running on a trusted LAN this risk is low — an attacker would first need to intercept traffic. If you expose the API over the internet, apply all of the following:
@@ -502,7 +476,7 @@ The `X-BackupSys-Signature` header authenticates the request body using HMAC-SHA
 - **Rotate `BACKUPSYS_API_KEY` regularly** — limits the replay window; treat it like a password
 - **Network-layer controls** — firewall allowlist, VPN, or Cloudflare Access in front of the API
 - **Keep request logs private** — do not expose raw access logs to untrusted parties
-- **`X-BackupSys-Timestamp` window check** — every authenticated request must include a `X-BackupSys-Timestamp` header containing the current Unix epoch (float). The server rejects any request whose timestamp deviates from server time by more than ±60 seconds, preventing captured requests from being replayed outside that window.
+- **`X-BackupSys-Timestamp` window check** — (v1 and v2) every authenticated request must include a `X-BackupSys-Timestamp` header containing the current Unix epoch (float). The server rejects any request whose timestamp deviates from server time by more than ±60 seconds, preventing captured requests from being replayed outside that window.
 - **Set `BACKUPSYS_TRUSTED_PROXY=true` when behind a reverse proxy** — Railway, Render, Fly.io, nginx, and similar platforms forward the real client IP in the `X-Forwarded-For` header. Enable this flag so the rate limiter sees individual client IPs rather than the proxy's address. Leave it unset (the default) for direct deployments — trusting `X-Forwarded-For` unconditionally allows IP spoofing.
 
 ### Rate limiter — single-worker limitation
@@ -540,21 +514,9 @@ If you suspect an encryption key has been compromised, rotate it without reinsta
 python backupsys_cli.py rotate-key --backup-dir /path/to/affected/backup/dir
 ```
 
-This re-encrypts every `.enc` file in the directory with a new key and updates the manifest. Keep a safe copy of both keys until you have verified that the rotated backups restore correctly. The `rotate_encryption_key()` function is also importable from `backup_engine.py` for scripted rotation.
+This re-encrypts every encrypted file in the directory with a new key and updates the manifest. Rotation is all-or-nothing: each file is first re-encrypted to a staged copy next to the original and verified by decrypting it with the new key, and only when every file has passed are the originals swapped out (the manifest last). If anything fails, the staged copies are removed and the backup is left exactly as it was, still on the old key. It needs temporary free space of about the size of the backup. If the process is killed mid-swap, the originals remain as `*.rotate-old` files and a later rotation refuses to run until they are restored (rename each back over its original name). Keep a safe copy of both keys until you have verified that the rotated backups remain usable. The `rotate_encryption_key()` function is also importable from `backup_engine.py` for scripted rotation.
 
 ## Known Limitations
-
-### Server-side restore is not implemented
-
-`POST /restore` returns HTTP 501 in this version.  Server-side (headless) restore is **not yet available** from the API.
-
-**Restore still works** via the desktop app and CLI — these enumerate files with `GET /manifest?backup_dir=<dir>`, download each one with `GET /files/<path>`, and reconstruct the backup locally.  From the CLI:
-
-```bash
-python backupsys_cli.py restore --watch "My Documents" --target C:\Restored
-```
-
-A future release will add a proper `POST /restore` endpoint that queues a restore command for the desktop agent, enabling fully headless / remote-triggered restores.  See the comment block above the `/restore` route in `backupsys_api.py` for the planned contract.
 
 ### In-process rate limiter is single-worker only
 

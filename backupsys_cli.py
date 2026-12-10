@@ -54,12 +54,15 @@ All the usual BackupSys env vars apply:
 
 import argparse
 import json
+import logging
 import os
 import sys
 import time
 import threading
 from datetime import datetime
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # ── Bootstrap: find project root ──────────────────────────────────────────────
 _HERE = Path(__file__).resolve().parent
@@ -105,7 +108,7 @@ def head(msg):  print(_c(f"\n{'─'*60}\n  {msg}\n{'─'*60}", "1"))
 
 def _human(n: int) -> str:
     for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024:
+        if n < 1024 and (unit == "B" or round(n, 1) < 1024):
             return f"{n:.1f} {unit}"
         n /= 1024
     return f"{n:.1f} PB"
@@ -121,12 +124,16 @@ def _resolve_watch(cfg: dict, spec: str):
 def _latest_backup_dir(destination: str, watch_name: str) -> str | None:
     """Return the path of the most-recent versioned backup dir for a watch."""
     dest = Path(destination)
+    # Whole-name match: the old glob "*__<name>" also matched the folders of
+    # watches whose name merely ends the same way ("my__docs" for "docs").
+    # (Self-contained on purpose; same rule as backup_engine.watch_backup_dirs.)
+    import re
     safe = "".join(c if c.isalnum() else "_" for c in watch_name)
-    candidates = sorted(dest.glob(f"*__{safe}"), reverse=True)
-    if candidates:
-        return str(candidates[0])
-    # Fallback: any dir matching YYYYMMDD_HHMMSS pattern
-    candidates = sorted(dest.glob("20[0-9][0-9][0-9][0-9][0-9][0-9]_*"), reverse=True)
+    pat = re.compile(r"\d{8}_\d{6}(?:_\d+)?__" + re.escape(safe))
+    candidates = sorted((d for d in dest.glob("*__*")
+                         if pat.fullmatch(d.name) and d.is_dir()), reverse=True)
+    # No fallback to "any dated folder": that belongs to another watch, and
+    # validating it printed "integrity OK" for the wrong data.
     return str(candidates[0]) if candidates else None
 
 
@@ -152,7 +159,7 @@ def cmd_list(args, cfg):
 def cmd_config(args, cfg):
     head("Active configuration (secrets redacted)")
     safe = dict(cfg)
-    for key in ("dest_sftp", "dest_ftp", "dest_https", "dest_webdav"):
+    for key in ("dest_sftp", "dest_ftp", "dest_https"):
         if key in safe and isinstance(safe[key], dict):
             safe[key] = {k: ("***" if "pass" in k.lower() or "token" in k.lower() else v)
                          for k, v in safe[key].items()}
@@ -235,10 +242,8 @@ def cmd_rotate_key(args, cfg):
 
     if result["ok"]:
         ok(f"Key rotation complete — {result['files_rotated']} file(s) re-encrypted.")
-        if result.get("errors"):
-            warn(f"{len(result['errors'])} file(s) could not be re-encrypted:")
-            for e_msg in result["errors"]:
-                err(f"  {e_msg}")
+        for w_msg in result.get("warnings", []):
+            warn(w_msg)
     else:
         err("Key rotation failed:")
         for e_msg in result.get("errors", ["Unknown error"]):
@@ -312,200 +317,6 @@ def cmd_validate(args, cfg):
             any_failed = True
 
     return 1 if any_failed else 0
-
-
-def cmd_restore(args, cfg):
-    """Restore a backup from the CLI — latest or a specific backup ID."""
-    import backup_engine
-
-    watch = args.watch
-    target = args.target.strip() if args.target else None
-    backup_id = args.backup_id.strip() if getattr(args, "backup_id", None) else None
-    full_chain = getattr(args, "full_chain", False)
-    overwrite = not getattr(args, "no_overwrite", False)
-
-    if not target:
-        err("--target <destination-folder> is required.")
-        return 1
-
-    watches = cfg.get("watches", [])
-    w = _resolve_watch(cfg, watch)
-    if not w:
-        err(f"Watch not found: '{watch}'")
-        info("Available watches:")
-        for ww in watches:
-            info(f"  {ww['id']}  {ww['name']}")
-        return 1
-
-    dest_global = cfg.get("destination", "")
-    w_dest = w.get("destination", "").strip() or dest_global
-    encrypt_key = w.get("encrypt_key") or None
-    dest_type   = cfg.get("dest_type", "local")
-
-    head(f"Restore — {w['name']}")
-
-    # ── Remote destinations: download backup index to a temp dir first ────────
-    # (mirrors the GUI's download-then-restore flow; backup_engine.list_backups
-    # and restore_backup only work on local paths)
-    _REMOTE_TYPES = {"sftp", "ftps", "ftp", "webdav", "https", "rclone"}
-    temp_dir = None
-
-    if dest_type in _REMOTE_TYPES:
-        import tempfile as _tmpmod
-        import shutil   as _shutil
-        try:
-            import transport_utils as _tu
-        except ImportError:
-            err("transport_utils module not found — cannot restore from a remote destination.")
-            return 1
-
-        temp_dir = _tmpmod.mkdtemp(prefix="backupsys_restore_")
-        info(f"Downloading backups from {dest_type.upper()} \u2192 {temp_dir} \u2026")
-        try:
-            if dest_type in ("sftp", "ftps"):
-                dl = _tu.download_from_sftp(
-                    w_dest, temp_dir, cfg.get("dest_sftp", {}),
-                    progress_cb=lambda n, fname: print(
-                        f"\r    \u2193 {n} file(s)  {fname[:50]:<50}", end="", flush=True),
-                )
-            elif dest_type == "ftp":
-                dl = _tu.download_from_ftp(
-                    w_dest, temp_dir, cfg.get("dest_ftp", {}),
-                    progress_cb=lambda n, fname: print(
-                        f"\r    \u2193 {n} file(s)  {fname[:50]:<50}", end="", flush=True),
-                )
-            elif dest_type == "webdav":
-                dl = _tu.download_from_webdav(
-                    w_dest, temp_dir, cfg.get("dest_webdav", {}),
-                    progress_cb=lambda n, fname: print(
-                        f"\r    \u2193 {n} file(s)  {fname[:50]:<50}", end="", flush=True),
-                )
-            elif dest_type == "https":
-                dl = _tu.download_from_https(
-                    w_dest, temp_dir, cfg.get("dest_https", {}),
-                    progress_cb=lambda n, fname: print(
-                        f"\r    \u2193 {n} file(s)  {fname[:50]:<50}", end="", flush=True),
-                )
-            elif dest_type == "rclone":
-                dl = _tu.download_from_rclone(
-                    w_dest, temp_dir, cfg.get("dest_rclone", {}))
-            else:
-                dl = {"status": "error", "error": f"Unsupported remote type: {dest_type}"}
-
-            print()  # newline after inline progress
-            if dl.get("status") != "ok":
-                err(f"Download from {dest_type.upper()} failed: "
-                    f"{dl.get('error', 'unknown error')}")
-                _shutil.rmtree(temp_dir, ignore_errors=True)
-                return 1
-
-            info(f"Download complete ({dl.get('downloaded', '?')} file(s)).")
-            w_dest = temp_dir   # point list_backups / restore at the local copy
-
-        except Exception as exc:
-            print()
-            err(f"Download from {dest_type.upper()} failed: {exc}")
-            _shutil.rmtree(temp_dir, ignore_errors=True)
-            return 1
-
-    # ── List backups (local path, or temp dir for remote) ─────────────────────
-    try:
-        backup_list = backup_engine.list_backups(w_dest, watch_id=w["id"])
-    except Exception as e:
-        err(f"Could not list backups: {e}")
-        if temp_dir:
-            import shutil; shutil.rmtree(temp_dir, ignore_errors=True)
-        return 1
-
-    if not backup_list:
-        err(f"No backups found for watch '{w['name']}' at: {w_dest}")
-        if temp_dir:
-            import shutil; shutil.rmtree(temp_dir, ignore_errors=True)
-        return 1
-
-    # Resolve which backup to restore
-    if backup_id:
-        # list_backups() returns manifest dicts keyed backup_id / backup_dir
-        # (NOT id / dir / path — those were always None, so the previous code
-        # could never match a backup or resolve its directory).
-        match = next((b for b in backup_list
-                      if b.get("backup_id") == backup_id
-                      or b.get("backup_dir", "").endswith(backup_id)), None)
-        if not match:
-            err(f"Backup ID '{backup_id}' not found. Available backups:")
-            for b in backup_list[-10:]:
-                info(f"  {b.get('backup_id', '?')}  {b.get('timestamp', '?')}  "
-                     f"{_human(b.get('total_size_bytes', 0))}  {b.get('status', '?')}")
-            return 1
-        chosen = match
-    else:
-        # Use most recent successful backup
-        chosen = next((b for b in reversed(backup_list)
-                       if b.get("status") == "success"), backup_list[-1])
-
-    backup_dir = chosen.get("backup_dir") or chosen.get("dir") or chosen.get("path", "")
-    if not backup_dir:
-        err("Could not determine backup directory path.")
-        if temp_dir:
-            import shutil; shutil.rmtree(temp_dir, ignore_errors=True)
-        return 1
-
-    info(f"Backup:  {chosen.get('timestamp', '?')}  "
-         f"({_human(chosen.get('total_size_bytes', 0))})  [{chosen.get('backup_id', '?')}]")
-    info(f"Restoring to: {target}")
-    if full_chain:
-        info("Mode: full incremental chain")
-    else:
-        info("Mode: single snapshot")
-    info("(overwrite existing files)" if overwrite else "(skip existing files)")
-
-    def _progress(copied, total, fname, **_):
-        if total > 0 and copied % max(1, total // 10) == 0:
-            pct = int(copied / total * 100)
-            bar = ("\u2588" * (pct // 5)).ljust(20)
-            print(f"\r    [{bar}] {pct:3d}%  {fname[:40]:<40}", end="", flush=True)
-
-    try:
-        try:
-            if full_chain:
-                result = backup_engine.restore_full_chain(
-                    destination=w_dest,
-                    watch_id=w["id"],
-                    target_path=target,
-                    up_to_backup_id=chosen.get("backup_id"),
-                    encrypt_key=encrypt_key,
-                    overwrite=overwrite,
-                    progress_cb=_progress,
-                )
-            else:
-                result = backup_engine.restore_backup(
-                    backup_dir=backup_dir,
-                    target_path=target,
-                    encrypt_key=encrypt_key,
-                    overwrite=overwrite,
-                    progress_cb=_progress,
-                )
-        except Exception as e:
-            print()
-            err(f"Restore failed: {e}")
-            return 1
-
-        print()  # newline after progress bar
-
-        if result.get("ok") or result.get("status") == "success":
-            ok(f"Restored {result.get('files_restored', result.get('restored', '?'))} "
-               f"file(s) to: {target}")
-            if result.get("skipped"):
-                info(f"Skipped: {result['skipped']} file(s) (already up to date)")
-            return 0
-        else:
-            err(f"Restore failed: {result.get('error', 'unknown error')}")
-            return 1
-    finally:
-        # Always remove the temp download dir, whether we succeeded or not
-        if temp_dir:
-            import shutil as _sh
-            _sh.rmtree(temp_dir, ignore_errors=True)
 
 
 def cmd_dryrun(args, cfg):
@@ -602,6 +413,7 @@ def _dispatch_notifications(cfg: dict, w: dict, result: dict) -> None:
             dispatch_ntfy,
             dispatch_telegram,
             dispatch_pushover,
+            should_notify,
         )
     except ImportError:
         return  # notification_utils not installed — skip silently
@@ -610,8 +422,7 @@ def _dispatch_notifications(cfg: dict, w: dict, result: dict) -> None:
 
     # ── Email ─────────────────────────────────────────────────────────────────
     ec = eff_cfg.get("email_config", {})
-    _email_flag = "notify_on_success" if is_success else "notify_on_failure"
-    if ec.get("enabled") and ec.get(_email_flag, not is_success):
+    if ec.get("enabled") and should_notify(ec, r_with_name):
         try:
             subject, body = build_backup_email(r_with_name)
         except Exception:
@@ -635,6 +446,8 @@ def _dispatch_notifications(cfg: dict, w: dict, result: dict) -> None:
     if url:
         if is_success and not eff_cfg.get("webhook_on_success", False):
             pass  # webhook_on_success not set — skip success pings
+        elif status == "cancelled" and not eff_cfg.get("webhook_on_cancel", False):
+            pass  # a user cancel is not a failure — skip unless opted in
         else:
             try:
                 send_webhook_notification(url, {
@@ -720,8 +533,6 @@ def cmd_backup(args, cfg):
             _cloud_cfg = {**cfg.get("dest_ftp", {}), "_dest_type": dest_type}
         elif dest_type == "https":
             _cloud_cfg = {**cfg.get("dest_https", {}), "_dest_type": "https"}
-        elif dest_type == "webdav":
-            _cloud_cfg = {**cfg.get("dest_webdav", {}), "_dest_type": "webdav"}
         elif dest_type == "gdrive":
             # FIX #4: accept "gdrive" as a legacy alias for "cloud" so configs
             # saved with dest_type:"gdrive" are not silently ignored by the CLI.
@@ -754,7 +565,13 @@ def cmd_backup(args, cfg):
                 bar = ("█" * (pct // 5)).ljust(20)
                 print(f"\r    [{bar}] {pct:3d}%  {fname[:40]:<40}", end="", flush=True)
 
+        _scan_last = [0.0]
+
         def _scan(path):
+            _now = time.time()
+            if _now - _scan_last[0] < 0.2:     # throttle console redraws
+                return
+            _scan_last[0] = _now
             print(f"\r    Scanning … {Path(path).name[:60]:<60}", end="", flush=True)
 
         t0 = time.time()
@@ -958,17 +775,7 @@ def cmd_search(args, cfg):
 # ── Feature 2: CLI helpers for config auto-backup ─────────────────────────────
 
 def cmd_config_backups(args, cfg):
-    """List or restore config.json auto-backups."""
-    if getattr(args, "restore_n", None):
-        n = args.restore_n
-        head(f"Restoring config backup #{n}")
-        result = config_manager.restore_config_backup(n)
-        if result["ok"]:
-            ok(f"config.json restored from backup #{n}. Restart BackupSys to apply.")
-        else:
-            err(f"Restore failed: {result['error']}")
-        return 0 if result["ok"] else 1
-
+    """List config.json auto-backups."""
     head("Config auto-backups")
     backups = config_manager.list_config_backups()
     if not backups:
@@ -984,7 +791,6 @@ def cmd_config_backups(args, cfg):
             f"{b['size'] // 1024} KB" if b["size"] >= 1024 else f"{b['size']} B",
             b["path"],
         ))
-    info(f"\n  To restore:  backupsys_cli config-backups --restore 1")
     return 0
 
 
@@ -1012,10 +818,12 @@ def main():
         help="Re-encrypt all backup files in a directory with a new key",
         description=(
             "Rotate the encryption key for every encrypted file inside a backup directory.\n"
-            "Decrypts each file with the old key and immediately re-encrypts it with\n"
-            "the new key in place.  The manifest hashes are updated accordingly.\n\n"
+            "All or nothing: every file is first re-encrypted to a staged copy and\n"
+            "verified with the new key; only then are the files swapped in and the\n"
+            "manifest rewritten.  If anything fails the backup is left unchanged.\n"
+            "Needs temporary free space of about the size of the backup.\n\n"
             "IMPORTANT: keep a safe copy of both keys until you have verified that the\n"
-            "rotated backups restore correctly.  The old key cannot be recovered.\n\n"
+            "rotated backups remain usable.  The old key cannot be recovered.\n\n"
             "Examples:\n"
             "  backupsys_cli rotate-key --backup-dir C:\\\\backups\\\\MyDocs_bk_abc123\n"
             "  backupsys_cli rotate-key --backup-dir /backups/MyDocs_bk_abc123 --yes"
@@ -1064,20 +872,6 @@ def main():
     _vgrp.add_argument("--all", action="store_true",
                        help="Validate latest backup for every active watch")
 
-    # restore
-    p_rst = sub.add_parser("restore", help="Restore a backup to a folder")
-    p_rst.add_argument("--watch", required=True, metavar="NAME_OR_ID",
-                       help="Watch name or ID to restore from")
-    p_rst.add_argument("--target", required=True, metavar="PATH",
-                       help="Destination folder to restore files into")
-    p_rst.add_argument("--backup-id", dest="backup_id", default=None,
-                       metavar="ID",
-                       help="Specific backup ID to restore (default: most recent)")
-    p_rst.add_argument("--full-chain", dest="full_chain", action="store_true",
-                       help="Replay full incremental chain up to the chosen backup")
-    p_rst.add_argument("--no-overwrite", dest="no_overwrite", action="store_true",
-                       help="Skip files that already exist in --target")
-
     # search — Feature 3: cross-watch backup catalog search
     p_srch = sub.add_parser(
         "search",
@@ -1101,22 +895,18 @@ def main():
     p_srch.add_argument("--verbose", "-v", action="store_true",
                         help="Also print the backup directory path for each hit")
 
-    # config-backups — Feature 2: list/restore auto config backups
+    # config-backups — Feature 2: list config.json auto-backups
     p_cbak = sub.add_parser(
         "config-backups",
-        help="List or restore config.json auto-backups",
+        help="List config.json auto-backups",
         description=(
             "BackupSys writes a rotating set of config backups (config.backup.1.json … .5.json)\n"
-            "every time settings are saved.  Use this command to inspect or recover them.\n\n"
+            "every time settings are saved.  Use this command to inspect them.\n\n"
             "Examples:\n"
-            "  backupsys_cli config-backups           # list available backups\n"
-            "  backupsys_cli config-backups --restore 1  # restore most recent backup"
+            "  backupsys_cli config-backups           # list available backups"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p_cbak.add_argument("--restore", dest="restore_n", type=int, default=None,
-                        metavar="N",
-                        help="Restore backup #N over config.json (1 = most recent)")
 
     args = parser.parse_args()
 
@@ -1134,7 +924,6 @@ def main():
         "backup":         cmd_backup,
         "dry-run":        cmd_dryrun,
         "validate":       cmd_validate,
-        "restore":        cmd_restore,
         "search":         cmd_search,         # Feature 3
         "config-backups": cmd_config_backups, # Feature 2
         "rotate-key":     cmd_rotate_key,

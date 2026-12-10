@@ -1,10 +1,251 @@
+import os
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 import logging
+
+# Seconds between checks while the initial poll snapshot waits for a running backup.
+_BASELINE_DEFER_POLL_S = 5.0
+_BASELINE_STALL_RETRY_S = 60.0     # wait before retaking a baseline whose scan stalled
+# UNC poll re-scan time limit (seconds): starts at the minimum, doubles after a
+# timeout, and follows 3x the real duration of a scan that finishes.
+_POLL_SCAN_TIMEOUT_MIN_S = 60
+_POLL_SCAN_TIMEOUT_MAX_S = 1800
+# Seconds between checks while the initial poll snapshot waits for an offline share.
+_BASELINE_OFFLINE_RETRY_S = 10.0
+# A poll scan that took longer than this makes the poll rest in proportion to it
+# (see _poll_rest_after_scan): a share that needs 2 minutes to list must not be
+# re-walked every 15 s, or the scan runs ~90 % of the time and starves the backup.
+_POLL_SCAN_REST_FROM_S = 10.0
+_POLL_SCAN_REST_FACTOR = 2.0
+_POLL_SCAN_REST_MAX_S = 600
 logger = logging.getLogger(__name__)
+
+# Only ONE poll snapshot (initial baseline or re-scan) runs at a time, process-wide.
+# Two watches = source + backup destination of each = 4 poll threads; at start-up
+# (and on every 15 s tick) they all walked their share at once, on top of the
+# backup's own scan, over the same SMB link.  Each walk then ran several times
+# slower, hit the scan time limit and was thrown away (observed: the same
+# "scan timed out after 60s" for days).  Taking turns lets each one finish.
+_POLL_SCAN_GATE = threading.Lock()
+
+
+def _acquire_poll_scan_gate(stop_event) -> bool:
+    """Wait for the poll-scan slot.  False if the watch was stopped meanwhile."""
+    while not stop_event.is_set():
+        if _POLL_SCAN_GATE.acquire(timeout=1.0):
+            return True
+    return False
+
+
+def _poll_rest_after_scan(scan_seconds: float) -> int:
+    """Extra seconds to wait before the next poll scan, given how long this one took."""
+    if scan_seconds < _POLL_SCAN_REST_FROM_S:
+        return 0
+    return int(min(_POLL_SCAN_REST_MAX_S, scan_seconds * _POLL_SCAN_REST_FACTOR))
+
+
+# Per-cycle poll diagnostics must stay bounded no matter how big the share is.
+# They used to list EVERY tracked file on EVERY completed poll scan: on a
+# 58 000-file share that is one 6 MB INFO line plus ~37 000 WARNING lines per
+# cycle (measured: ~8 MB of log, 2 s of CPU) - the 10 MB rotating log was
+# overwritten several times per cycle, so a diagnosis of a long-running problem
+# found only the last few minutes.  A share up to _POLL_DIAG_FULL_MAX_FILES
+# files keeps the full per-file view; bigger ones log changed files only.
+_POLL_DIAG_FULL_MAX_FILES = 200
+_POLL_DIAG_MAX_LINES = 50          # per-file lines per cycle when over the limit
+_POLL_DIAG_LIST_ITEMS = 20         # (type, path) pairs shown in one summary line
+_OFFICE_EXTS_DIAG = frozenset({'.xlsx', '.xls', '.docx', '.doc', '.pptx',
+                               '.ppt', '.xlsm', '.xlsb', '.docm', '.pptm'})
+
+
+def _fmt_changes(changes, limit: int = _POLL_DIAG_LIST_ITEMS) -> str:
+    """Short, bounded text for a list of change records (log lines)."""
+    shown = [(c.get("type"), c.get("path")) for c in changes[:limit]]
+    more = len(changes) - len(shown)
+    return f"{shown}" + (f" ... and {more} more" if more > 0 else "")
+
+
+def _poll_office_diag(snap: dict, new_snap: dict, changes: list) -> list:
+    """(rel, old_meta, new_meta, status) rows to log for Office files this cycle.
+
+    Small share (<= _POLL_DIAG_FULL_MAX_FILES files): every Office file, changed
+    or not - the original diagnostic for missed .xlsx modifications.
+    Big share: only the Office files that changed, found in O(changes) instead
+    of by sorting and scanning every tracked file.
+    """
+    by_path = {c["path"]: c.get("type") for c in changes}
+    if len(snap) + len(new_snap) <= _POLL_DIAG_FULL_MAX_FILES:
+        rels = sorted(set(snap) | set(new_snap))
+    else:
+        rels = sorted(by_path)
+    rows = []
+    for rel in rels:
+        if os.path.splitext(rel)[1].lower() not in _OFFICE_EXTS_DIAG:
+            continue
+        old, new = snap.get(rel), new_snap.get(rel)
+        if old is None and new is None and rel not in by_path:
+            continue
+        rows.append((rel, old, new, (by_path.get(rel) or "UNCHANGED").upper()))
+    return rows
+
+
+class _CancelOnStopOrBackup:
+    """cancel_event stand-in: set when the watch stops OR a backup starts.
+
+    A poll scan that is already walking when a backup begins used to carry on
+    (the pause check only runs BEFORE a scan starts), competing with the backup
+    for the SMB link until it finished or timed out.
+    """
+
+    def __init__(self, stop_event, backup_running_fn):
+        self._stop = stop_event
+        self._bk = backup_running_fn
+        self._next = 0.0
+        self._bk_seen = False
+
+    def is_set(self) -> bool:
+        if self._stop.is_set():
+            return True
+        if self._bk_seen:
+            return True
+        now = time.monotonic()
+        if now >= self._next:
+            self._next = now + 1.0
+            try:
+                self._bk_seen = bool(self._bk())
+            except Exception:
+                self._bk_seen = False
+        return self._bk_seen
+
+    def set(self) -> None:
+        self._stop.set()
+
+    @property
+    def backup_started(self) -> bool:
+        return self._bk_seen and not self._stop.is_set()
+
+# ── UNC change-notify helpers (pure, so they can be unit-tested off Windows) ──
+# ReadDirectoryChangesW fails with ERROR_INVALID_PARAMETER (87) when the buffer
+# is larger than 64 KB and the directory is on a network share (documented).
+UNC_NOTIFY_BUF_SIZE = 64 * 1024
+
+_ERR_INVALID_HANDLE    = 6
+_ERR_INVALID_PARAMETER = 87
+_ERR_OPERATION_ABORTED = 995
+_ERR_NOTIFY_ENUM_DIR   = 1022
+
+
+def classify_notify_read(ok, nbytes: int, err: int) -> str:
+    """What to do after one synchronous ReadDirectoryChangesW call.
+
+    "data"      - records are in the buffer: parse them.
+    "overflow"  - the server dropped notifications: reopen the handle.  A
+                  synchronous call that SUCCEEDS with 0 bytes is how Windows
+                  reports this, and so is error 1022.
+    "stop"      - the handle was closed or cancelled (995 / 6): leave the loop.
+    "bad_param" - error 87: the call itself is invalid (e.g. buffer too big for
+                  a network path).  Reopening cannot help, so do not treat it
+                  as an overflow.
+    "retry"     - any other failure: wait and call again.
+
+    ``err`` is only meaningful when ``ok`` is false.  Before this was split out,
+    the branch for 995/87/6 was unreachable: ``nbytes`` is reset to 0 before each
+    call, so every failed call was routed to the overflow path.
+    """
+    if ok:
+        return "data" if nbytes > 0 else "overflow"
+    if err == _ERR_NOTIFY_ENUM_DIR:
+        return "overflow"
+    if err in (_ERR_OPERATION_ABORTED, _ERR_INVALID_HANDLE):
+        return "stop"
+    if err == _ERR_INVALID_PARAMETER:
+        return "bad_param"
+    return "retry"
+
+
+def _path_exists(path: str) -> bool:
+    """os.path.exists that never raises (a dead share can raise OSError)."""
+    try:
+        return os.path.exists(path)
+    except OSError:
+        return False
+
+
+def scan_means_share_offline(old_snap, new_snap, root_exists=None, path: str = "") -> bool:
+    """True when an EMPTY scan result only means the share/folder is unreachable.
+
+    backup_engine.build_snapshot returns {} for a root that does not exist, so
+    "offline" and "empty" look the same.  Diffing such a scan against a real
+    baseline reports every file as deleted (and the reverse - an empty baseline
+    taken while offline - reports every file as added once the share returns).
+    Only checked when the scan is empty and the baseline is not, so a healthy
+    scan costs no extra filesystem call.
+    """
+    if new_snap or not old_snap:
+        return False
+    exists = root_exists if root_exists is not None else _path_exists
+    return not exists(path)
+
+
+class NotifyHandleGuard:
+    """Owns the directory handle of one UNC notify thread.
+
+    The thread blocks inside a synchronous ReadDirectoryChangesW, so setting a
+    stop event alone does not wake it: it kept running (and kept its handle on
+    the share open) until the next change.  stop() cancels the pending call from
+    another thread instead.  The handle is reopened after an overflow, so
+    reopen / close / cancel are serialised by one lock: a cancel can never hit a
+    handle that is being closed or has just been replaced.
+
+    The Windows calls are injected (``cancel_io`` / ``close_handle``) so the
+    ordering logic is testable on any OS.
+    """
+
+    def __init__(self, cancel_io: Callable, close_handle: Callable):
+        self._cancel_io = cancel_io
+        self._close_handle = close_handle
+        self._lock = threading.Lock()
+        self._handle = None
+
+    def set(self, handle) -> None:
+        with self._lock:
+            self._handle = handle
+
+    def close(self) -> None:
+        """Close the current handle (idempotent)."""
+        with self._lock:
+            h, self._handle = self._handle, None
+            if h is not None:
+                self._close_handle(h)
+
+    def cancel(self) -> bool:
+        """Cancel the blocked read on the current handle.  True if one existed."""
+        with self._lock:
+            if self._handle is None:
+                return False
+            try:
+                self._cancel_io(self._handle)
+            except Exception:
+                logger.debug("[unc_notify] CancelIoEx failed", exc_info=True)
+            return True
+
+    def stop_thread(self, thread, timeout: float = 2.0, step: float = 0.1) -> bool:
+        """Cancel until *thread* exits (True) or *timeout* passes (False).
+
+        Cancelling repeatedly closes the window where the thread is between two
+        reads: CancelIoEx finds nothing to cancel then, and the next read would
+        block again.
+        """
+        deadline = time.monotonic() + timeout
+        while thread.is_alive():
+            self.cancel()
+            thread.join(step)
+            if time.monotonic() >= deadline:
+                break
+        return not thread.is_alive()
 
 # Import config_manager for persistent history
 try:
@@ -14,7 +255,70 @@ except ImportError:
 
 # Pending change buffer per watch_id
 _pending: Dict[str, List[dict]] = {}
+
+
+def _pending_without(bucket, path, dest=None, event_type=None):
+    """Rows of *bucket* not superseded by a new event (see handlers.base)."""
+    from handlers.base import pending_without
+    return pending_without(bucket, path, dest, event_type)
+
+
+# Watch ids whose pending queue overflowed (rows were dropped, see
+# handlers.base.MAX_PENDING_PER_WATCH).  The queue is then NOT a complete list of
+# what changed, so callers must not use it for a "changed files only" scan.
+# Guarded by _lock; cleared together with the queue.
+_pending_overflow: set = set()
 _lock = threading.Lock()
+
+# Rows handed to a running (or failed) backup by WatcherManager.begin_backup().
+# watch_id -> { token: {"rows": [...], "overflow": bool} }, tokens ascending.
+# They are still "pending" - get_pending() / pending_count() / pending_overflowed()
+# include them - until commit_backup() confirms a successful backup that covered
+# them.  Rows that arrive WHILE the backup runs go to the live queue (_pending)
+# and survive the commit: the old "clear everything when the backup finishes"
+# threw away every change made during a long backup, and the next changed-files
+# scan then never looked at those files.  Guarded by _lock.
+_inflight: Dict[str, Dict[int, dict]] = {}
+_backup_token_seq: int = 0
+
+# Safety net for the changed-files fast path.  That path trusts the pending
+# queue completely, so a change the observer never reported (a dropped SMB
+# notification, an event lost while the app was not running, a watcher restart)
+# would be skipped forever.  A complete scan is therefore forced when the last
+# SUCCESSFUL one is older than this (and once after every app start).
+# config.json: "full_scan_interval_hours" (0 turns the safety net off).
+DEFAULT_FULL_SCAN_INTERVAL_HOURS = 24.0
+
+
+def full_scan_interval_seconds(cfg) -> float:
+    """Seconds between forced full scans from *cfg* (0 = never force one).
+
+    Tolerates a missing / hand-edited value: anything that is not a
+    non-negative number falls back to the default instead of raising.
+    """
+    try:
+        hours = float((cfg or {}).get("full_scan_interval_hours",
+                                      DEFAULT_FULL_SCAN_INTERVAL_HOURS))
+    except (TypeError, ValueError, AttributeError):
+        hours = DEFAULT_FULL_SCAN_INTERVAL_HOURS
+    if hours != hours or hours < 0:          # NaN or negative
+        hours = DEFAULT_FULL_SCAN_INTERVAL_HOURS
+    return hours * 3600.0
+
+
+def _cap_pending_locked(watch_id: str) -> None:
+    """Enforce handlers.base.MAX_PENDING_PER_WATCH on one queue.
+
+    The caller holds _lock.  The watchdog handlers already capped the queue;
+    the UNC-notify, poll and remote-tick writers did not, so on a busy share
+    that nobody drained it grew without bound.  Dropped rows are flagged in
+    _pending_overflow so the backup falls back to a full scan.
+    """
+    from handlers.base import MAX_PENDING_PER_WATCH
+    q = _pending.get(watch_id)
+    if q is not None and len(q) > MAX_PENDING_PER_WATCH:
+        _pending[watch_id] = q[-MAX_PENDING_PER_WATCH:]
+        _pending_overflow.add(watch_id)
 
 # Per-path SMB session snapshot cache.
 # Keyed by normalised lowercase path.  Written whenever watchdog captures a live
@@ -158,12 +462,23 @@ def start_smb_session_poller(host: str, smb_audit_cfg: dict,
     and stores results in _smb_session_cache.  Safe to call multiple times for
     the same host — only one thread per host is started.
     """
+    # Check, register the stop event and publish the thread under ONE lock hold:
+    # two watches on the same host starting together used to both pass the
+    # check, and the second overwrote the first one's stop event (its thread
+    # could then never be stopped).  A thread that was told to stop but has not
+    # exited yet does not count as running.
     with _smb_session_cache_lock:
-        if host in _smb_session_poll_threads and _smb_session_poll_threads[host].is_alive():
+        _cur = _smb_session_poll_threads.get(host)
+        _cur_stop = _smb_session_poll_stops.get(host)
+        # ident is None while a thread is created but not started yet.
+        if (_cur is not None and (_cur.is_alive() or _cur.ident is None)
+                and not (_cur_stop is not None and _cur_stop.is_set())):
             return   # already running
-
-    stop_evt = threading.Event()
-    _smb_session_poll_stops[host] = stop_evt
+        stop_evt = threading.Event()
+        _smb_session_poll_stops[host] = stop_evt
+        t = threading.Thread(target=lambda: _poll_loop(),
+                             name=f"smb-sess-poll-{host}", daemon=True)
+        _smb_session_poll_threads[host] = t
 
     def _poll_loop():
         import socket as _sp_sock
@@ -246,8 +561,6 @@ def start_smb_session_poller(host: str, smb_audit_cfg: dict,
 
         logger.info(f"[smb_session_poller] Stopped for host={host!r}")
 
-    t = threading.Thread(target=_poll_loop, name=f"smb-sess-poll-{host}", daemon=True)
-    _smb_session_poll_threads[host] = t
     t.start()
 
 
@@ -540,7 +853,7 @@ if WATCHDOG_AVAILABLE:
         history persistence) lives in handlers/base.py (BaseEventHandler).
         """
 
-        def __init__(self, watch_id: str, on_change: Optional[Callable] = None, exclude_patterns: Optional[List[str]] = None, smb_audit_cfg: Optional[dict] = None):
+        def __init__(self, watch_id: str, on_change: Optional[Callable] = None, exclude_patterns: Optional[List[str]] = None, smb_audit_cfg: Optional[dict] = None, root: Optional[str] = None, single_file: Optional[bool] = None):
             super().__init__()
             # Lazy import avoids circular dependency: handlers/base.py imports
             # watcher at call-time; importing handlers here (inside the guarded
@@ -550,23 +863,69 @@ if WATCHDOG_AVAILABLE:
             from handlers.modify_handler import ModifyEventHandler
             from handlers.rename_handler import RenameEventHandler
 
-            _args = (watch_id, on_change, exclude_patterns, smb_audit_cfg)
-            self._add_handler = AddEventHandler(*_args)
-            self._del_handler = DeleteEventHandler(*_args)
-            self._mod_handler = ModifyEventHandler(*_args)
-            self._ren_handler = RenameEventHandler(*_args)
+            _args = (watch_id, on_change, exclude_patterns, smb_audit_cfg, root)
+            self._add_handler = AddEventHandler(*_args, single_file=single_file)
+            # The four handlers share one known-file index (see base.FileIndex).
+            _idx = self._add_handler.index
+            self._del_handler = DeleteEventHandler(*_args, index=_idx, single_file=single_file)
+            self._mod_handler = ModifyEventHandler(*_args, index=_idx, single_file=single_file)
+            self._ren_handler = RenameEventHandler(*_args, index=_idx, single_file=single_file)
+
+        def _dispatch(self, handler, event: FileSystemEvent) -> None:
+            """Run one handler and keep the observer thread alive if it fails.
+
+            watchdog calls these callbacks from its dispatcher thread and does
+            not catch exceptions: one error in ANY handler ended that thread,
+            so the watch silently stopped reporting every later change until
+            the periodic dead-observer check restarted it (and the changes in
+            between were lost).  Log the failure and carry on with the next
+            event instead.
+            """
+            try:
+                handler.handle(event)
+            except Exception:
+                logger.exception(
+                    f"[watchdog] handler {type(handler).__name__} failed on "
+                    f"{getattr(event, 'event_type', '?')} "
+                    f"{getattr(event, 'src_path', '?')!r} - event skipped, "
+                    f"watch keeps running (watch_id={getattr(handler, 'watch_id', None)!r})")
+                # The event was NOT recorded.  The changed-files fast path is
+                # built only from the pending queue, so a silently dropped event
+                # means that file is never backed up (until the periodic full
+                # scan).  Every other place that loses rows flags this; the
+                # known-file index may also lack / still list the file, so a
+                # later folder delete must not trust it either.
+                try:
+                    handler._flag_queue_incomplete(
+                        f"{type(handler).__name__} failed on "
+                        f"{getattr(event, 'src_path', '?')!r}")
+                    handler._flag_index_incomplete(
+                        f"{type(handler).__name__} failed on "
+                        f"{getattr(event, 'src_path', '?')!r}")
+                except Exception:
+                    logger.debug("[watchdog] could not flag the queue incomplete",
+                                 exc_info=True)
 
         def on_modified(self, event: FileSystemEvent):
-            self._mod_handler.handle(event)
+            self._dispatch(self._mod_handler, event)
 
         def on_created(self, event: FileSystemEvent):
-            self._add_handler.handle(event)
+            self._dispatch(self._add_handler, event)
 
         def on_deleted(self, event: FileSystemEvent):
-            self._del_handler.handle(event)
+            self._dispatch(self._del_handler, event)
 
         def on_moved(self, event: FileSystemEvent):
-            self._ren_handler.handle(event)
+            self._dispatch(self._ren_handler, event)
+
+        def close(self) -> None:
+            """Stop background work (folder-expansion timers) of all handlers."""
+            for h in (self._add_handler, self._del_handler,
+                      self._mod_handler, self._ren_handler):
+                try:
+                    h.close()
+                except Exception:
+                    pass
 
 
 # ─── Watcher manager ─────────────────────────────────────────────────────────
@@ -577,9 +936,12 @@ class WatcherManager:
     # Seconds to wait after the last file-change event before firing the callback.
     # Prevents flooding the UI when an editor auto-saves many files in quick succession.
     DEBOUNCE_DELAY: float = 2.0
+    # Seconds between restart attempts of a watch whose restart failed.
+    RESTART_RETRY_INTERVAL: float = 30.0
 
     def __init__(self):
         self._observers:        Dict[str, object]            = {}
+        self._event_handlers:   Dict[str, object]            = {}  # watch_id -> _Handler
         self._poll_threads:     Dict[str, threading.Thread]  = {}
         self._poll_stop_events: Dict[str, threading.Event]   = {}
         self._debounce_timers:  Dict[str, threading.Timer]   = {}
@@ -590,11 +952,48 @@ class WatcherManager:
         # to rebuild its snapshot baseline on the next iteration instead of
         # diffing against a stale pre-backup snapshot.
         self._snap_reset_events: Dict[str, threading.Event] = {}
+        # Full-scan safety net (see full_scan_interval_seconds).  Both guarded
+        # by _lock.  _last_full_scan: watch_id -> time.monotonic() of the last
+        # backup that scanned the whole tree AND succeeded.  _full_scan_tokens:
+        # begin_backup() token -> watch_id for backups started as full scans.
+        self._last_full_scan: Dict[str, float] = {}
+        self._full_scan_tokens: Dict[int, str] = {}
         # Real-time UNC change-notify threads (Windows ReadDirectoryChangesW).
         # These replace the 15s poll for UNC paths — they fire within ~1 second
         # of any change, regardless of which client made it.
         self._unc_notify_threads:    Dict[str, threading.Thread] = {}
         self._unc_notify_stop_events: Dict[str, threading.Event] = {}
+        self._unc_notify_guards:     Dict[str, NotifyHandleGuard] = {}
+        # unc_key -> {"mode": "starting"|"realtime"|"poll-only"|"stopped",
+        #             "reason", "since", "overflows", "last_overflow"}.  Lets the
+        # app show that real-time detection has degraded without reading logs.
+        self._unc_notify_status:     Dict[str, dict] = {}
+        # Watches whose restart after a dead observer FAILED (e.g. the share was
+        # still offline): watch_id -> monotonic time of the next retry.  Without
+        # this the dead observer entry was already gone, so check_and_restart_dead
+        # never saw the watch again and it stayed dead after the share came back.
+        self._restart_wanted: Dict[str, float] = {}
+        # watch_id -> host whose SMB session poller (start_smb_session_poller) the
+        # watch uses.  The poller is shared per host and keeps the credentials of
+        # the watch that started it, so it must be stopped when the LAST watch on
+        # that host stops - otherwise it runs for the life of the process and a
+        # restarted watch with changed SMB credentials silently keeps using the
+        # old ones (start_smb_session_poller returns early while one is running).
+        self._smb_poller_hosts: Dict[str, str] = {}
+
+    def _smb_poller_acquire(self, watch_id: str, host: str) -> None:
+        """Remember that *watch_id* relies on the session poller of *host*."""
+        if host:
+            with _lock:
+                self._smb_poller_hosts[watch_id] = host
+
+    def _smb_poller_release(self, watch_id: str) -> None:
+        """Forget *watch_id*'s poller; stop the poller when no other watch uses it."""
+        with _lock:
+            host = self._smb_poller_hosts.pop(watch_id, None)
+            still_used = host is not None and host in self._smb_poller_hosts.values()
+        if host and not still_used:
+            stop_smb_session_poller(host)
 
     # ── Debounce helper ───────────────────────────────────────────────────────
 
@@ -623,11 +1022,15 @@ class WatcherManager:
             return None
 
         def _debounced(wid: str, entry: dict):
-            # Key on (watch_id, path, type) so different event types for the
-            # same file are debounced independently and both fire.
+            # Key on (watch_id, path, type, dest) so different event types for
+            # the same file are debounced independently and both fire.  The
+            # destination is part of the key because a "renamed" row's path is
+            # the OLD name: two renames from the same old name (a.txt -> b.txt,
+            # then a new a.txt -> c.txt) must not cancel each other's callback.
             _path_key = (entry.get("path") or "").lower()
             _type_key = entry.get("type") or ""
-            _db_key   = (wid, _path_key, _type_key)
+            _dest_key = (entry.get("dest") or "").lower()
+            _db_key   = (wid, _path_key, _type_key, _dest_key)
             with self._debounce_lock:
                 existing = self._debounce_timers.pop(_db_key, None)
                 if existing is not None:
@@ -650,7 +1053,7 @@ class WatcherManager:
                             if _history_persist_suppressor(
                                 wid, entry.get("type"), entry.get("path")
                             ):
-                                logger.info(
+                                logger.debug(
                                     f"[watcher] real-time event SUPPRESSED by hook: "
                                     f"watch_id={wid!r} type={entry.get('type')!r} "
                                     f"path={entry.get('path')!r} "
@@ -712,7 +1115,8 @@ class WatcherManager:
             return False
 
         # For single files, watch the parent directory but filter to only that file
-        if p.is_file():
+        _single_file = p.is_file()
+        if _single_file:
             _target_filename = p.name
             path = str(p.parent)
             if exclude_patterns is None:
@@ -722,16 +1126,35 @@ class WatcherManager:
             if f"!{_target_filename}" not in exclude_patterns:
                 exclude_patterns.append(f"!{_target_filename}")
 
+        # A rule written as a full path (D:\backups\test2) never matched: rules
+        # are matched below the watched folder.  Same conversion the backup uses,
+        # so the watcher and the backup always agree on what is excluded.
+        if exclude_patterns:
+            try:
+                from backup_engine import (normalize_exclude_patterns as _norm_excl,
+                                           describe_exclude_problem as _desc_excl)
+                exclude_patterns, _excl_warn = _norm_excl(exclude_patterns, path)
+                for _w in _excl_warn:
+                    logger.warning(f"[watcher.start] watch_id={watch_id!r}: exclusion rule "
+                                   f"{_desc_excl(_w, path)}")
+            except Exception:
+                logger.debug("[suppressed] exclude-pattern normalisation failed.", exc_info=True)
+
         is_unc = self._is_unc_path(path)
 
         if WATCHDOG_AVAILABLE:
+            handler = None
             try:
                 debounced = self._make_debounced_callback(watch_id, on_change)
-                handler  = _Handler(watch_id, debounced, exclude_patterns=exclude_patterns, smb_audit_cfg=smb_audit_cfg)
+                handler  = _Handler(watch_id, debounced, exclude_patterns=exclude_patterns, smb_audit_cfg=smb_audit_cfg, root=path,
+                                     single_file=_single_file)
                 observer = Observer()
-                observer.schedule(handler, path, recursive=True)
+                # Single-file watch: parent dir only, so same-named files in
+                # subfolders are not reported as the target.
+                observer.schedule(handler, path, recursive=not p.is_file())
                 observer.start()
                 self._observers[watch_id] = observer
+                self._event_handlers[watch_id] = handler
                 logger.info(f"[watcher.start] watchdog Observer started for watch_id={watch_id!r} path={path!r}")
 
                 # FIX: For UNC/network paths, watchdog's ReadDirectoryChangesW only
@@ -767,7 +1190,8 @@ class WatcherManager:
                     notify_ok = self._start_unc_notify(
                         watch_id, path,
                         self._make_debounced_callback(watch_id, on_change),
-                        exclude_patterns
+                        exclude_patterns,
+                        single_file=_single_file,
                     )
                     if not notify_ok:
                         logger.warning(
@@ -807,8 +1231,7 @@ class WatcherManager:
                     import socket as _wstart_sock
                     _unc_smb_host = ""
                     try:
-                        _unc_parts = path.lstrip("\\").split("\\")
-                        _unc_smb_host = _unc_parts[0] if _unc_parts else ""
+                        _unc_smb_host = self._unc_host(path)
                     except Exception:
                         pass
                     if _unc_smb_host and smb_audit_cfg:
@@ -823,6 +1246,7 @@ class WatcherManager:
                             own_host=_wstart_own_host,
                             own_ip=_wstart_own_ip,
                         )
+                        self._smb_poller_acquire(watch_id, _unc_smb_host)
                         logger.info(
                             f"[watcher] SMB session cache poller started for host={_unc_smb_host!r} "
                             f"(poll every {_SMB_SESSION_POLL_INTERVAL_S}s, 24h history)"
@@ -860,6 +1284,7 @@ class WatcherManager:
                             own_host=_wstart_local_host,
                             own_ip=_wstart_local_ip,
                         )
+                        self._smb_poller_acquire(watch_id, _wstart_local_ip)
                         logger.info(
                             f"[watcher] LOCAL-SHARE SMB session cache poller started for "
                             f"own_host={_wstart_local_host!r} own_ip={_wstart_local_ip!r} "
@@ -876,8 +1301,27 @@ class WatcherManager:
                         )
 
                 return True
-            except Exception:
-                pass
+            except Exception as _start_err:
+                logger.warning(
+                    f"[watcher] watchdog start failed for {path!r}: {_start_err!r} "
+                    f"— falling back to polling"
+                )
+                # The observer may already be running; stop and forget it so we
+                # don't end up with an observer AND a poll thread (duplicates).
+                _half = self._observers.pop(watch_id, None)
+                if _half is not None:
+                    try:
+                        _half.stop()
+                    except Exception:
+                        pass
+                # ...and its handler (timers + background index thread).
+                _half_eh = self._event_handlers.pop(watch_id, None) or handler
+                if _half_eh is not None:
+                    try:
+                        _half_eh.close()
+                    except Exception:
+                        pass
+                self._stop_unc_notify(watch_id)
 
         logger.warning(
             f"[watcher] watchdog unavailable — polling every 60s for: {path}"
@@ -906,6 +1350,19 @@ class WatcherManager:
         return pending
 
     def stop(self, watch_id: str):
+        self._restart_wanted.pop(watch_id, None)
+        # Nobody watched this folder from now until a restart: changes made in
+        # that gap are not in the pending queue, so the next backup must scan
+        # everything (see full_scan_due).
+        with _lock:
+            self._last_full_scan.pop(watch_id, None)
+            # A full-scan backup that is still running holds a token that
+            # commit_backup() would turn into a fresh "last full scan" - but
+            # its scan may have passed files before this gap, so it cannot
+            # vouch for changes made while nobody watched.  Forget the token.
+            for _t in [t for t, w in self._full_scan_tokens.items()
+                       if w == watch_id]:
+                del self._full_scan_tokens[_t]
         if watch_id in self._observers:
             try:
                 self._observers[watch_id].stop()
@@ -913,6 +1370,15 @@ class WatcherManager:
             except Exception:
                 pass
             del self._observers[watch_id]
+
+        # Cancel the handler's delayed folder-expansion timers: they would
+        # otherwise fire after the watch is gone and refill its pending queue.
+        _eh = self._event_handlers.pop(watch_id, None)
+        if _eh is not None:
+            try:
+                _eh.close()
+            except Exception:
+                pass
 
         if watch_id in self._poll_stop_events:
             self._poll_stop_events[watch_id].set()
@@ -931,18 +1397,43 @@ class WatcherManager:
         # Also stop the real-time UNC notify thread if one was started
         self._stop_unc_notify(watch_id)
 
-        # Cancel any pending debounce timer for this watch
-        with self._debounce_lock:
-            t = self._debounce_timers.pop(watch_id, None)
-            if t is not None:
-                t.cancel()
+        # ...and the shared SMB session poller if this was its last watch.
+        self._smb_poller_release(watch_id)
+
+        # Cancel any pending debounce timers for this watch.  Timers are keyed
+        # by (watch_id, path, type) tuples, so popping by the bare watch_id
+        # (the old code) never matched and stopped watches kept firing.
+        self._cancel_debounce_timers(watch_id)
 
         with _lock:
             _pending.pop(watch_id, None)
+            _pending_overflow.discard(watch_id)
+            _inflight.pop(watch_id, None)
 
-    def restart(self, watch_id: str, path: str, on_change: Optional[Callable] = None, exclude_patterns: Optional[List[str]] = None, source_type: str = "local") -> bool:
+    def restart(self, watch_id: str, path: str, on_change: Optional[Callable] = None, exclude_patterns: Optional[List[str]] = None, source_type: str = "local", interval_min: int = 0, smb_audit_cfg: Optional[dict] = None) -> bool:
         self.stop(watch_id)
-        return self.start(watch_id, path, on_change, exclude_patterns, source_type=source_type)
+        ok = self.start(watch_id, path, on_change, exclude_patterns, interval_min=interval_min, source_type=source_type, smb_audit_cfg=smb_audit_cfg)
+        if ok:
+            # stop() threw the queue away and nothing was watched in between:
+            # whatever changed meanwhile is unknown, so the next backup must not
+            # trust a "changed files only" list built from what arrives now.
+            self._mark_queue_incomplete(watch_id)
+        return ok
+
+    def _mark_queue_incomplete(self, watch_id: str) -> None:
+        """Make the next backup of *watch_id* scan everything (see pending_overflowed)."""
+        with _lock:
+            _pending_overflow.add(watch_id)
+
+    def _cancel_debounce_timers(self, watch_id: str) -> None:
+        """Cancel every debounce timer belonging to *watch_id* (and its
+        __unc_notify / __unc_poll / __dest companions' base id exactly)."""
+        with self._debounce_lock:
+            for key in [k for k in self._debounce_timers
+                        if isinstance(k, tuple) and k and k[0] == watch_id]:
+                t = self._debounce_timers.pop(key, None)
+                if t is not None:
+                    t.cancel()
 
     def stop_all(self):
         self._running = False
@@ -950,16 +1441,129 @@ class WatcherManager:
             self.stop(wid)
 
     def get_pending(self, watch_id: str) -> List[dict]:
+        """Rows not yet confirmed as backed up: in-flight batches, then live rows."""
         with _lock:
-            return list(_pending.get(watch_id, []))
+            return self._all_rows_locked(watch_id)
+
+    @staticmethod
+    def _all_rows_locked(watch_id: str) -> List[dict]:
+        rows: List[dict] = []
+        for batch in _inflight.get(watch_id, {}).values():
+            rows.extend(batch["rows"])
+        rows.extend(_pending.get(watch_id, []))
+        return rows
+
+    def pending_overflowed(self, watch_id: str) -> bool:
+        """True if rows of *watch_id*'s pending queue were dropped (queue full).
+
+        The remaining rows are then only a subset of the real changes: do not
+        use them as the exact set of changed files.
+        """
+        with _lock:
+            return (watch_id in _pending_overflow
+                    or any(b["overflow"] for b in _inflight.get(watch_id, {}).values()))
 
     def get_all_pending(self) -> Dict[str, List[dict]]:
         with _lock:
-            return {wid: list(changes) for wid, changes in _pending.items()}
+            out = {}
+            for wid in set(_pending) | set(_inflight):
+                rows = self._all_rows_locked(wid)
+                if rows:
+                    out[wid] = rows
+            return out
+
+    def begin_backup(self, watch_id: str):
+        """Hand the pending rows of *watch_id* to a backup that is about to start.
+
+        Returns ``(token, rows, overflowed)``: every row not yet confirmed as
+        backed up (earlier failed backups' rows included) and whether any rows
+        were dropped, in which case *rows* is not the full list of changes and
+        the backup must scan everything.  The live queue is emptied atomically,
+        so a change that arrives after this call is NOT part of the returned
+        rows and is kept by commit_backup().
+
+        Pass *token* to commit_backup() when the backup succeeded.  Do nothing
+        if it failed or was cancelled: the rows stay pending and the next
+        backup gets them again.
+        """
+        global _backup_token_seq
+        from handlers.base import MAX_PENDING_PER_WATCH
+        with _lock:
+            _backup_token_seq += 1
+            token = _backup_token_seq
+            live = _pending.pop(watch_id, [])
+            live_over = watch_id in _pending_overflow
+            _pending_overflow.discard(watch_id)
+            batches = _inflight.setdefault(watch_id, {})
+            batches[token] = {"rows": live, "overflow": live_over}
+            # Repeated failed backups must not grow this without bound.
+            if sum(len(b["rows"]) for b in batches.values()) > MAX_PENDING_PER_WATCH:
+                merged = [r for b in batches.values() for r in b["rows"]]
+                batches.clear()
+                batches[token] = {"rows": merged[-MAX_PENDING_PER_WATCH:],
+                                  "overflow": True}
+            rows = self._all_rows_locked(watch_id)
+            overflowed = any(b["overflow"] for b in batches.values())
+        return token, rows, overflowed
+
+    def full_scan_due(self, watch_id: str, interval_s: float) -> bool:
+        """True if the next backup of *watch_id* must scan everything.
+
+        That is the case when no full scan has succeeded since the app started,
+        or the last one is older than *interval_s*.  ``interval_s <= 0``
+        disables the safety net.
+        """
+        if not interval_s or interval_s <= 0:
+            return False
+        with _lock:
+            last = self._last_full_scan.get(watch_id)
+        return last is None or time.monotonic() - last >= interval_s
+
+    def note_scan_mode(self, watch_id: str, token: Optional[int], full: bool) -> None:
+        """Remember whether the backup holding *token* scans the whole tree.
+
+        Counted only when commit_backup() later confirms the backup succeeded:
+        a failed or cancelled run verified nothing.
+        """
+        if token is None:
+            return
+        with _lock:
+            # Tokens of earlier backups that never committed (failed runs).
+            for t in [t for t, w in self._full_scan_tokens.items()
+                      if w == watch_id and t <= token]:
+                del self._full_scan_tokens[t]
+            if full:
+                self._full_scan_tokens[token] = watch_id
+
+    def commit_backup(self, watch_id: str, token: Optional[int] = None):
+        """A backup that started with begin_backup() *token* succeeded.
+
+        Forgets the rows it (and any earlier, failed backup) was given.  Rows
+        that arrived since begin_backup() stay pending.  With ``token=None``
+        (no begin_backup was done) this is the old clear_pending().
+        """
+        if token is None:
+            self.clear_pending(watch_id)
+            return
+        with _lock:
+            if self._full_scan_tokens.pop(token, None) is not None:
+                self._last_full_scan[watch_id] = time.monotonic()
+            batches = _inflight.get(watch_id)
+            if batches:
+                for t in [t for t in batches if t <= token]:
+                    del batches[t]
+                if not batches:
+                    _inflight.pop(watch_id, None)
+        self._signal_snapshot_reset(watch_id)
 
     def clear_pending(self, watch_id: str):
         with _lock:
             _pending.pop(watch_id, None)
+            _pending_overflow.discard(watch_id)
+            _inflight.pop(watch_id, None)
+        self._signal_snapshot_reset(watch_id)
+
+    def _signal_snapshot_reset(self, watch_id: str):
         # Always reset the snapshot baseline for all poll threads (main, __unc_notify, __unc_poll)
         for poll_id in (watch_id, watch_id + "__unc_notify", watch_id + "__unc_poll"):
             evt = self._snap_reset_events.get(poll_id)
@@ -988,7 +1592,8 @@ class WatcherManager:
 
     def pending_count(self, watch_id: str) -> int:
         with _lock:
-            return len(_pending.get(watch_id, []))
+            return (len(_pending.get(watch_id, []))
+                    + sum(len(b["rows"]) for b in _inflight.get(watch_id, {}).values()))
 
     def check_and_restart_dead(
         self,
@@ -997,6 +1602,8 @@ class WatcherManager:
         on_change=None,
         exclude_patterns=None,
         interval_min: int = 0,
+        source_type: str = "local",
+        smb_audit_cfg: Optional[dict] = None,
     ) -> bool:
         """
         Check if the observer for *watch_id* has died (e.g. network share went
@@ -1004,7 +1611,16 @@ class WatcherManager:
         Returns True if a restart was performed.
         """
         obs = self._observers.get(watch_id)
-        if obs is not None and not obs.is_alive():
+        dead = obs is not None and not obs.is_alive()
+        retry = False
+        if not dead and watch_id in self._restart_wanted:
+            if self.is_watching(watch_id):
+                self._restart_wanted.pop(watch_id, None)
+            else:
+                retry = time.monotonic() >= self._restart_wanted[watch_id]
+        if not (dead or retry):
+            return False
+        if dead:
             logger.warning(
                 f"[watcher] Observer for '{watch_id}' died — restarting (path: {path})"
             )
@@ -1014,15 +1630,31 @@ class WatcherManager:
             except Exception:
                 pass
             del self._observers[watch_id]
-            # Cancel any stale debounce timer
-            with self._debounce_lock:
-                t = self._debounce_timers.pop(watch_id, None)
-                if t is not None:
-                    t.cancel()
-            # Restart
-            self.start(watch_id, path, on_change, exclude_patterns, interval_min)
-            return True
-        return False
+            # Retire the dead observer's event handler too.  start() below
+            # creates a NEW handler and overwrites _event_handlers[watch_id];
+            # the old one was never closed, so its folder-expansion timers
+            # kept firing into this watch's pending queue and its known-file
+            # index (a full tree walk) was never released.
+            _old_eh = self._event_handlers.pop(watch_id, None)
+            if _old_eh is not None:
+                try:
+                    _old_eh.close()
+                except Exception:
+                    pass
+            # Cancel any stale debounce timers
+            self._cancel_debounce_timers(watch_id)
+        # Restart with the SAME settings the watch was originally started with
+        ok = self.start(watch_id, path, on_change, exclude_patterns, interval_min,
+                        source_type=source_type, smb_audit_cfg=smb_audit_cfg)
+        if ok:
+            self._restart_wanted.pop(watch_id, None)
+            # Nothing was watched while the observer was dead (share offline):
+            # the queue misses those changes, so the next backup scans everything.
+            self._mark_queue_incomplete(watch_id)
+        else:
+            # Still unavailable (share offline): try again later.
+            self._restart_wanted[watch_id] = time.monotonic() + self.RESTART_RETRY_INTERVAL
+        return bool(ok)
 
     # ── internal ──────────────────────────────────────────────────────────────
 
@@ -1034,8 +1666,13 @@ class WatcherManager:
         path: str,
         on_change: Optional[Callable],
         exclude_patterns: Optional[List[str]] = None,
+        single_file: bool = True,
     ) -> bool:
         """Start a real-time ReadDirectoryChangesW watcher for a UNC path.
+
+        ``single_file``: the watch is one file (``path`` is its parent folder).
+        Only then does a plain "!name" include rule match solely in the root;
+        on a folder watch it matches at any depth, like the backup engine.
 
         WHY THIS IS NEEDED
         ──────────────────
@@ -1061,31 +1698,58 @@ class WatcherManager:
             return False
 
         unc_key = watch_id + "__unc_notify"
-        if unc_key in self._unc_notify_threads:
-            return True  # already running
+        _existing = self._unc_notify_threads.get(unc_key)
+        if _existing is not None:
+            if _existing.is_alive():
+                return True  # already running
+            # The thread ended on its own (gave up / error): start a fresh one
+            # instead of reporting a dead thread as "already running".
+            self._unc_notify_threads.pop(unc_key, None)
+            self._unc_notify_stop_events.pop(unc_key, None)
+            self._unc_notify_guards.pop(unc_key, None)
 
         stop_evt = threading.Event()
         self._unc_notify_stop_events[unc_key] = stop_evt
+        def _set_status(**kw) -> None:
+            cur = dict(self._unc_notify_status.get(unc_key) or {})
+            cur.update(kw)
+            self._unc_notify_status[unc_key] = cur
+
+        self._unc_notify_status[unc_key] = {
+            "mode": "starting", "reason": "", "overflows": 0, "last_overflow": None,
+            "since": datetime.now().isoformat(),
+        }
 
         _excl = exclude_patterns or []
 
         def _unc_excl(path_str: str) -> bool:
-            """Inline exclusion check matching BaseEventHandler._is_excluded."""
+            """Exclusion check - same rules as BaseEventHandler._is_excluded."""
+            _p = Path(path_str)
+            from handlers.base import (include_only_patterns, include_only_excluded,
+                                       is_download_temp, blacklist_excluded,
+                                       is_app_owned, is_dest_watch_id)
+            if is_download_temp(path_str):
+                return True   # half-downloaded files: same rule as BaseEventHandler
+            # Match against the path below the watch root only, so a parent
+            # folder named like a pattern can't silence the whole watch.
+            try:
+                _parts = _p.relative_to(Path(path)).parts
+            except Exception:
+                _parts = _p.parts
+            # Folders the backup never reads (not for a destination watch).
+            if not is_dest_watch_id(watch_id) and is_app_owned(_parts):
+                return True
             if not _excl:
                 return False
-            import fnmatch as _fn
-            _p = Path(path_str)
-            _inc_only = [_pat[1:] for _pat in _excl if _pat.startswith("!")]
+            _inc_only = include_only_patterns(_excl)
             if _inc_only:
-                return _p.name not in _inc_only
-            for _pat in _excl:
-                if _pat.startswith("!"):
-                    continue
-                if _fn.fnmatch(_p.name, _pat):
-                    return True
-                if any(_fn.fnmatch(_part, _pat) for _part in _p.parts):
-                    return True
-            return False
+                # Same rules as BaseEventHandler / backup_engine (globs such as
+                # "*.docx" match at any depth; plain names only in the root).
+                return include_only_excluded(_parts, _inc_only,
+                                             top_level_literals=single_file)
+            # One shared implementation: this thread used to carry its own copy
+            # that lacked the ancestor-folder rule for path-style patterns.
+            return blacklist_excluded(_p.name, _parts, _excl)
 
         # Use the same _callback_id logic as the poll thread so events are
         # recorded under the real watch_id, not the "__unc_notify" variant.
@@ -1098,11 +1762,23 @@ class WatcherManager:
         _snap_reset_events_ref = self._snap_reset_events
 
         def _notify_thread():
+            guard = None   # created below (needs ctypes)
             try:
                 import ctypes
                 import ctypes.wintypes as wt
 
                 kernel32 = ctypes.windll.kernel32
+                # Without a pointer-sized restype a failed CreateFileW returns the
+                # 32-bit value -1, which never equals INVALID_HANDLE_VALUE
+                # (0xFFFF...FFFF on 64-bit), so open failures went undetected.
+                kernel32.CreateFileW.restype = wt.HANDLE
+                kernel32.CancelIoEx.argtypes = [wt.HANDLE, ctypes.c_void_p]
+                kernel32.CancelIoEx.restype = wt.BOOL
+                guard = NotifyHandleGuard(
+                    cancel_io=lambda h: kernel32.CancelIoEx(h, None),
+                    close_handle=kernel32.CloseHandle,
+                )
+                self._unc_notify_guards[unc_key] = guard
 
                 # ── Constants ────────────────────────────────────────────────
                 FILE_LIST_DIRECTORY        = 0x0001
@@ -1140,30 +1816,11 @@ class WatcherManager:
                     ACTION_RENAMED_NEW: None,   # skip — paired with RENAMED_OLD
                 }
 
-                # ── Open a handle to the UNC directory ───────────────────────
-                hDir = kernel32.CreateFileW(
-                    path,
-                    FILE_LIST_DIRECTORY,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    None,
-                    OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-                    None,
-                )
-                if hDir == INVALID_HANDLE_VALUE:
-                    err = ctypes.GetLastError()
-                    logger.warning(
-                        f"[unc_notify] CreateFileW failed for {path} "
-                        f"(error {err}) — falling back to poll"
-                    )
-                    return
-
-                logger.info(f"[unc_notify] Real-time SMB2 CHANGE_NOTIFY active for: {path}")
-
-                # 64 KB per call — but robocopy during a backup generates a huge
-                # flood of notifications that can overflow the buffer.  Use 256 KB
-                # to reduce overflow risk.  We handle overflow explicitly below.
-                BUF_SIZE   = 262144
+                # 64 KB is the documented maximum for a network path: a larger
+                # buffer makes the call fail with ERROR_INVALID_PARAMETER (87).
+                # A robocopy flood can still overflow it; overflow is handled
+                # explicitly below and the supplemental poll is the safety net.
+                BUF_SIZE   = UNC_NOTIFY_BUF_SIZE
                 buf        = ctypes.create_string_buffer(BUF_SIZE)
                 bytes_ret  = wt.DWORD(0)
 
@@ -1188,7 +1845,14 @@ class WatcherManager:
                         f"[unc_notify] CreateFileW failed for {path} "
                         f"(error {err}) — falling back to poll"
                     )
+                    _set_status(mode="poll-only", reason=f"open failed (error {err})")
                     return
+                guard.set(hDir)
+                if stop_evt.is_set():
+                    # stop() ran before the guard existed: nothing could cancel us.
+                    self._unc_notify_guards.pop(unc_key, None)
+                    return
+                _set_status(mode="realtime", reason="")
 
                 logger.info(f"[unc_notify] Real-time SMB2 CHANGE_NOTIFY active for: {path}")
 
@@ -1206,6 +1870,58 @@ class WatcherManager:
                 _OVERFLOW_GIVE_UP_AT = 20     # give up unc_notify after this many consecutive overflows
                 import time as _time_mod
                 _last_overflow_ts = 0.0  # monotonic time of last overflow
+
+                # OLD half of a rename waiting for its NEW half.  Kept across reads:
+                # the two records can land in different ReadDirectoryChangesW buffers.
+                prev_old_name = ""
+
+                def _emit(_etype: str, _path: str, _dest: Optional[str] = None) -> None:
+                    """Queue one event (and call back), unless its path is excluded."""
+                    if _unc_excl(_path):
+                        logger.debug(f"[unc_notify] EXCLUDED: {_path!r} — dropping event")
+                        return
+                    entry = {
+                        "type":             _etype,
+                        "path":             _path,
+                        "dest":             _dest,
+                        "timestamp":        datetime.now().isoformat(),
+                        "size":             0,
+                        "detection_source": "unc_notify",
+                    }
+                    if _etype == "deleted":
+                        logger.warning(
+                            f"[unc_notify] Detected DELETION: {_path!r} "
+                            f"(watch_id={_callback_id!r} overflow_count={_OVERFLOW_COUNT})"
+                        )
+                    else:
+                        logger.info(f"[unc_notify] Detected {_etype.upper()}: {_path!r} (watch_id={_callback_id!r})")
+                    with _lock:
+                        bucket = _pending.setdefault(_callback_id, [])
+                        _pending[_callback_id] = _pending_without(bucket, _path, _dest, _etype)
+                        _pending[_callback_id].append(entry)
+                        _cap_pending_locked(_callback_id)
+                    if on_change:
+                        try:
+                            on_change(_callback_id, entry)
+                        except Exception as cb_err:
+                            logger.warning(f"[unc_notify] callback error: {cb_err}")
+
+                def _emit_rename(_old: str, _new: str) -> None:
+                    """A paired OLD/NEW rename.  Same rules as RenameEventHandler."""
+                    from handlers.base import is_download_temp as _is_dl_tmp
+                    if not _old:
+                        _emit("added", _new)         # NEW half without an OLD half
+                        return
+                    _old_x, _new_x = _unc_excl(_old), _unc_excl(_new)
+                    if _old_x and _new_x:
+                        return
+                    if _new_x:
+                        _emit("deleted", _old)       # renamed into an excluded name
+                    elif _old_x:
+                        # temp name -> real name (atomic save / finished download)
+                        _emit("added" if _is_dl_tmp(_old) else "modified", _new)
+                    else:
+                        _emit("renamed", _old, _new)
 
                 while not stop_evt.is_set():
                     # Reset backoff + overflow counter if the handle has been stable long enough.
@@ -1230,10 +1946,12 @@ class WatcherManager:
                     if stop_evt.is_set():
                         break
 
-                    if not ok or bytes_ret.value == 0:
-                        err = ctypes.GetLastError()
+                    _err = ctypes.GetLastError() if not ok else 0
+                    _verdict = classify_notify_read(ok, bytes_ret.value, _err)
+                    if _verdict != "data":
+                        err = _err
 
-                        if err == ERROR_NOTIFY_ENUM_DIR or bytes_ret.value == 0:
+                        if _verdict == "overflow":
                             # Buffer overflow — the SMB server dropped our CHANGE_NOTIFY
                             # subscription.  We must close and reopen the handle
                             # to re-register.  This happens when a same-host robocopy
@@ -1248,7 +1966,10 @@ class WatcherManager:
                                 f"[unc_notify] Buffer overflow (ERROR_NOTIFY_ENUM_DIR) "
                                 f"for {path} — reopening handle in {_overflow_backoff:.1f}s"
                             )
-                            kernel32.CloseHandle(hDir)
+                            guard.close()
+                            _st = self._unc_notify_status.get(unc_key) or {}
+                            _set_status(overflows=int(_st.get("overflows", 0)) + 1,
+                                        last_overflow=datetime.now().isoformat())
 
                             # Wake the poll thread for a normal diff via the dedicated
                             # __wakeup event (NOT snap_reset_event, which would destroy
@@ -1295,11 +2016,18 @@ class WatcherManager:
                                     f"subscription. Disabling unc_notify; the 15s poll will "
                                     f"handle all change detection."
                                 )
+                                _set_status(mode="poll-only",
+                                            reason=f"gave up after {_OVERFLOW_COUNT} consecutive overflows")
                                 return
 
                             hDir = _open_handle()
                             if hDir == INVALID_HANDLE_VALUE:
                                 logger.warning(f"[unc_notify] Reopen failed for {path} — giving up")
+                                _set_status(mode="poll-only", reason="reopen failed after overflow")
+                                return
+                            guard.set(hDir)
+                            if stop_evt.is_set():
+                                guard.close()
                                 return
                             logger.info(
                                 f"[unc_notify] Handle reopened — real-time detection restored for: {path} "
@@ -1307,18 +2035,30 @@ class WatcherManager:
                             )
                             continue
 
-                        if err in (995, 87, 6):
+                        if _verdict == "stop":
                             # 995 = ERROR_OPERATION_ABORTED (handle closed by stop)
-                            # 87  = ERROR_INVALID_PARAMETER
                             # 6   = ERROR_INVALID_HANDLE
                             break
+                        if _verdict == "bad_param":
+                            # 87 = ERROR_INVALID_PARAMETER: reopening cannot fix a
+                            # call the server rejects.  Say so (it used to be logged
+                            # as an "overflow") and leave detection to the poll.
+                            logger.warning(
+                                f"[unc_notify] ReadDirectoryChangesW rejected its "
+                                f"parameters (error 87, buffer={BUF_SIZE} bytes) for "
+                                f"{path} - disabling unc_notify; the 15s poll will "
+                                f"handle change detection."
+                            )
+                            guard.close()
+                            _set_status(mode="poll-only",
+                                        reason="ReadDirectoryChangesW rejected its parameters (error 87)")
+                            return
                         logger.warning(f"[unc_notify] ReadDirectoryChangesW error {err} — retrying")
                         stop_evt.wait(1)
                         continue
 
                     # ── Parse FILE_NOTIFY_INFORMATION records ────────────────
                     offset = 0
-                    prev_old_name = ""
                     while offset < bytes_ret.value:
                         try:
                             next_offset  = ctypes.c_ulong.from_buffer_copy(buf, offset).value
@@ -1329,59 +2069,46 @@ class WatcherManager:
                         except Exception:
                             break
 
-                        etype = ACTION_MAP.get(action)
-                        if etype is not None:
-                            full_path = str(Path(path) / fname)
-                            logger.debug(f"[unc_notify] Raw event: action={action} etype={etype!r} fname={fname!r} full_path={full_path!r}")
-                            _excl_result = _unc_excl(full_path)
-                            if _excl_result:
-                                logger.debug(f"[unc_notify] EXCLUDED: {full_path!r} — dropping event")
-                            if not _excl_result:
-                                entry = {
-                                    "type":             etype,
-                                    "path":             full_path,
-                                    "dest":             None,
-                                    "timestamp":        datetime.now().isoformat(),
-                                    "size":             0,
-                                    "detection_source": "unc_notify",
-                                }
-                                if etype == "deleted":
-                                    logger.warning(
-                                        f"[unc_notify] Detected DELETION: {full_path!r} "
-                                        f"(watch_id={_callback_id!r} overflow_count={_OVERFLOW_COUNT})"
-                                    )
-                                else:
-                                    logger.info(f"[unc_notify] Detected {etype.upper()}: {full_path!r} (watch_id={_callback_id!r})")
-                                if action == ACTION_RENAMED_OLD:
-                                    prev_old_name = full_path
-                                elif action == ACTION_RENAMED_NEW and prev_old_name:
-                                    entry["type"] = "renamed"
-                                    entry["dest"] = full_path
-                                    entry["path"] = prev_old_name
-                                    prev_old_name = ""
-
-                                with _lock:
-                                    bucket = _pending.setdefault(_callback_id, [])
-                                    _pending[_callback_id] = [
-                                        e for e in bucket if e["path"] != entry["path"]
-                                    ]
-                                    _pending[_callback_id].append(entry)
-
-                                if on_change:
-                                    try:
-                                        on_change(_callback_id, entry)
-                                    except Exception as cb_err:
-                                        logger.warning(f"[unc_notify] callback error: {cb_err}")
+                        full_path = str(Path(path) / fname)
+                        logger.debug(f"[unc_notify] Raw event: action={action} fname={fname!r} full_path={full_path!r}")
+                        if action == ACTION_RENAMED_OLD:
+                            if prev_old_name:
+                                _emit("deleted", prev_old_name)   # its NEW half never came
+                            prev_old_name = full_path
+                        elif action == ACTION_RENAMED_NEW:
+                            # Pair with the OLD half.  This used to sit under an
+                            # "etype is not None" test that is always False for
+                            # RENAMED_NEW (ACTION_MAP -> None), so the branch was
+                            # dead: renames were queued with dest=None and the new
+                            # name was never picked up by the changed-files backup.
+                            _old_name, prev_old_name = prev_old_name, ""
+                            _emit_rename(_old_name, full_path)
+                        else:
+                            if prev_old_name:
+                                _emit("deleted", prev_old_name)
+                                prev_old_name = ""
+                            _etype = ACTION_MAP.get(action)
+                            if _etype is not None:
+                                _emit(_etype, full_path)
 
                         if next_offset == 0:
                             break
                         offset += next_offset
 
-                kernel32.CloseHandle(hDir)
+                guard.close()
+                _set_status(mode="stopped", reason="")
                 logger.info(f"[unc_notify] Stopped for: {path}")
 
             except Exception as exc:
                 logger.warning(f"[unc_notify] Fatal error for {path}: {exc} — falling back to poll")
+                _set_status(mode="poll-only", reason=f"fatal error: {exc}")
+            finally:
+                # Every exit path (return / break / error) releases the handle.
+                if guard is not None:
+                    try:
+                        guard.close()
+                    except Exception:
+                        pass
 
         t = threading.Thread(target=_notify_thread, daemon=True, name=f"unc-notify-{watch_id}")
         t.start()
@@ -1393,6 +2120,7 @@ class WatcherManager:
         if not t.is_alive():
             self._unc_notify_stop_events.pop(unc_key, None)
             self._unc_notify_threads.pop(unc_key, None)
+            self._unc_notify_guards.pop(unc_key, None)
             logger.warning(f"[unc_notify] Thread exited immediately for {path} — will use poll fallback")
             return False
 
@@ -1404,7 +2132,25 @@ class WatcherManager:
         evt = self._unc_notify_stop_events.pop(unc_key, None)
         if evt:
             evt.set()
-        self._unc_notify_threads.pop(unc_key, None)
+        thread = self._unc_notify_threads.pop(unc_key, None)
+        guard = self._unc_notify_guards.pop(unc_key, None)
+        self._unc_notify_status.pop(unc_key, None)
+        # The thread is blocked inside ReadDirectoryChangesW: setting the event
+        # does not wake it.  Cancel the call so it exits now, releases its
+        # directory handle and cannot overlap with a restarted watch.
+        if thread is not None and guard is not None and thread is not threading.current_thread():
+            if not guard.stop_thread(thread, timeout=2.0):
+                logger.warning(f"[unc_notify] thread for {watch_id!r} did not stop within 2s")
+
+    def get_unc_notify_status(self, watch_id: str) -> Optional[dict]:
+        """Real-time detection status of a UNC watch, or None if it has no notify thread.
+
+        ``mode`` is "realtime", "poll-only" (degraded: ``reason`` says why),
+        "starting" or "stopped"; ``overflows`` counts buffer overflows since the
+        thread started.
+        """
+        st = self._unc_notify_status.get(watch_id + "__unc_notify")
+        return dict(st) if st else None
 
     def _start_polling(self, watch_id: str, path: str, on_change: Optional[Callable], exclude_patterns: Optional[List[str]] = None, interval_min: int = 0, source_type: str = "local", smb_audit_cfg: Optional[dict] = None):
         """Simple polling fallback — checks mtimes every 60 seconds.
@@ -1413,12 +2159,20 @@ class WatcherManager:
         re-diffs on each tick.
         """
         try:
-            from backup_engine import build_snapshot, diff_snapshots
+            from backup_engine import build_snapshot, diff_snapshots, ScanStalledError
             import backup_engine as _backup_engine_mod
         except ImportError as e:
             import logging as _log
             _log.getLogger(__name__).error(f"[watcher] polling disabled — backup_engine import failed: {e}")
             return
+
+        # A restart (e.g. check_and_restart_dead on a UNC watch) re-enters here
+        # for the same id.  Retire the previous poll thread first; otherwise its
+        # stop event is overwritten, it can never be stopped, and every change
+        # is reported twice for the lifetime of the app.
+        _prev_stop = self._poll_stop_events.get(watch_id)
+        if _prev_stop is not None:
+            _prev_stop.set()
 
         stop_event = threading.Event()
         self._poll_stop_events[watch_id] = stop_event
@@ -1470,12 +2224,30 @@ class WatcherManager:
                     with _lock:
                         _pending.setdefault(_callback_id, [])
                         _pending[_callback_id].append(entry)
+                        _cap_pending_locked(_callback_id)
                     if _debounced_cb:
                         try:
                             _debounced_cb(_callback_id, entry)
                         except Exception:
                             pass
                 return
+
+            # A baseline taken while the share is offline is EMPTY (build_snapshot
+            # returns {} for a missing root).  When the share came back, every file
+            # was then reported as "added".  Wait until the root is reachable.
+            _offline_logged = False
+            while not stop_event.is_set() and not _path_exists(path):
+                if not _offline_logged:
+                    logger.warning(
+                        f"[watcher] {path} is not reachable - initial poll snapshot "
+                        f"deferred until it is (watch_id={_callback_id!r})")
+                    _offline_logged = True
+                stop_event.wait(_BASELINE_OFFLINE_RETRY_S)
+            if stop_event.is_set():
+                return
+            if _offline_logged:
+                logger.info(f"[watcher] {path} is reachable again - taking initial "
+                            f"poll snapshot (watch_id={_callback_id!r})")
 
             # ── One-time startup flush + initial snapshot ─────────────────────
             # Flush SMB dir cache once to ensure the baseline is fresh.
@@ -1489,7 +2261,54 @@ class WatcherManager:
             except Exception as exc:
                 logger.warning(f"[watcher] Failed to flush SMB dir cache before initial poll: {exc}")
 
-            snap = build_snapshot(path, exclude_patterns=_excl)
+            # Do not take the baseline while a backup is copying: on a big share it
+            # is a second full walk over the same SMB link (app restart with a
+            # queued backup resuming = two walks at once).  Wait for the backup to
+            # finish, then scan.  The scan itself stops when the watch is stopped
+            # OR when a backup starts meanwhile (then it is retried afterwards),
+            # and only one poll thread walks its share at a time.
+            snap = None
+            _waited_logged = False
+            while snap is None and not stop_event.is_set():
+                try:
+                    _bk_busy = bool(_backup_engine_mod.is_backup_running())
+                except Exception:
+                    _bk_busy = False
+                if _bk_busy:
+                    if not _waited_logged:
+                        logger.info(
+                            f"[watcher] backup running - initial poll snapshot of {path} "
+                            f"deferred until it finishes (watch_id={_callback_id!r})")
+                        _waited_logged = True
+                    stop_event.wait(_BASELINE_DEFER_POLL_S)
+                    continue
+                if not _acquire_poll_scan_gate(stop_event):
+                    return
+                _yield = _CancelOnStopOrBackup(stop_event, _backup_engine_mod.is_backup_running)
+                try:
+                    snap = build_snapshot(path, exclude_patterns=_excl, cancel_event=_yield)
+                except InterruptedError:
+                    if stop_event.is_set():
+                        return
+                    logger.info(
+                        f"[watcher] backup started - initial poll snapshot of {path} "
+                        f"abandoned, retried after it finishes (watch_id={_callback_id!r})")
+                    _waited_logged = True
+                    snap = None
+                except ScanStalledError as _stall:
+                    # A listing never answered (dead SMB link).  Without this the
+                    # error ended the poll thread for good: the watch then never
+                    # saw another change until the app was restarted.
+                    logger.warning(
+                        f"[watcher] initial poll snapshot of {path} stalled ({_stall}) - "
+                        f"retrying in {_BASELINE_STALL_RETRY_S:.0f}s (watch_id={_callback_id!r})")
+                    snap = None
+                    stop_event.wait(_BASELINE_STALL_RETRY_S)
+                finally:
+                    _POLL_SCAN_GATE.release()
+            if stop_event.is_set() or snap is None:
+                return
+
             logger.info(
                 f"[watcher] UNC poll initial snapshot: {len(snap)} file(s) in {path} "
                 f"(watch_id={_callback_id!r})"
@@ -1513,6 +2332,10 @@ class WatcherManager:
 
             # ── Main poll loop ────────────────────────────────────────────────
             _poll_cycle = 0
+            _scan_backoff = 0
+            _scan_timeout = _POLL_SCAN_TIMEOUT_MIN_S   # grows while scans keep timing out
+            _poll_paused_logged = False
+            _offline_poll_logged = False
             while not stop_event.is_set():
                 _poll_cycle += 1
                 is_unc_poll = watch_id.endswith("__unc_poll")
@@ -1529,6 +2352,12 @@ class WatcherManager:
                         )
                 else:
                     poll_secs = max(30, interval_min * 60) if interval_min > 0 else 60
+                # FIX: after a scan timed out, wait longer before the next attempt
+                # (doubling, capped at 5 min, reset by the first scan that finishes).
+                # Before, a share too big to scan in 60 s was re-scanned from scratch
+                # every 15 s, i.e. the scan ran ~80 % of the time and fought the
+                # backup copy for the same 100 Mbps link / SMB server.
+                poll_secs = max(poll_secs, _scan_backoff)
 
                 # ── Sleep phase ───────────────────────────────────────────────
                 # We sleep for poll_secs but can wake early via two signals:
@@ -1591,7 +2420,7 @@ class WatcherManager:
                     break
 
                 # ── Diff phase ────────────────────────────────────────────────
-                logger.info(
+                logger.debug(
                     f"[watcher] UNC poll cycle #{_poll_cycle} entering diff phase "
                     f"(watch_id={_callback_id!r} is_unc_poll={is_unc_poll} "
                     f"baseline={len(snap)} file(s) "
@@ -1617,6 +2446,12 @@ class WatcherManager:
                             except Exception:
                                 pass
                             new_snap = build_snapshot(path, previous=snap, exclude_patterns=_excl)
+                            if scan_means_share_offline(snap, new_snap, path=path):
+                                logger.warning(
+                                    f"[watcher] {path} is not reachable - skipping the "
+                                    f"post-backup rescan, baseline preserved "
+                                    f"(watch_id={_callback_id!r})")
+                                continue
                             # After a backup reset, ALWAYS use size_only=True:
                             # robocopy preserves source mtime so the first post-backup
                             # diff will see mtime drift on every file — even on local
@@ -1655,8 +2490,9 @@ class WatcherManager:
                                         pass
                                 with _lock:
                                     bucket = _pending.setdefault(_callback_id, [])
-                                    _pending[_callback_id] = [e for e in bucket if e["path"] != full_path]
+                                    _pending[_callback_id] = _pending_without(bucket, full_path)
                                     _pending[_callback_id].append(entry)
+                                    _cap_pending_locked(_callback_id)
                                 if _debounced_cb:
                                     try:
                                         _debounced_cb(_callback_id, entry)
@@ -1666,6 +2502,30 @@ class WatcherManager:
                             _last_diff_mono = time.monotonic()
                             logger.info(f"[watcher] UNC poll snapshot reset after backup for: {path}")
                             continue  # restart sleep phase with fresh baseline
+
+                    # While a backup is copying, do NOT re-scan the share: the scan
+                    # competes with the copy for the same SMB link (a 90k-file share
+                    # over 100 Mbps took minutes per scan).  The baseline is kept, so
+                    # anything that changed is picked up by the first scan after
+                    # the backup has finished.
+                    try:
+                        _bk_running = bool(_backup_engine_mod.is_backup_running())
+                    except Exception:
+                        _bk_running = False
+                    if _bk_running:
+                        if not _poll_paused_logged:
+                            logger.info(
+                                f"[watcher] poll cycle #{_poll_cycle}: backup running - "
+                                f"re-scan paused (watch_id={_callback_id!r})"
+                            )
+                            _poll_paused_logged = True
+                        continue
+                    if _poll_paused_logged:
+                        logger.info(
+                            f"[watcher] backup finished - poll re-scans resume "
+                            f"(watch_id={_callback_id!r})"
+                        )
+                        _poll_paused_logged = False
 
                     # Normal diff cycle — flush SMB dir cache before scanning.
                     # The Windows SMB2 client caches directory listings for up to
@@ -1683,7 +2543,7 @@ class WatcherManager:
                     if is_unc_poll:
                         try:
                             _backup_engine_mod.flush_smb_dir_cache(path)
-                            logger.info(
+                            logger.debug(
                                 f"[watcher] UNC poll cycle #{_poll_cycle} flushed SMB dir cache "
                                 f"before scan (watch_id={_callback_id!r})"
                             )
@@ -1694,7 +2554,7 @@ class WatcherManager:
                                 f"(watch_id={_callback_id!r})"
                             )
 
-                    logger.info(
+                    logger.debug(
                         f"[watcher] UNC poll cycle #{_poll_cycle} starting diff: baseline={len(snap)} file(s) "
                         f"(watch_id={_callback_id!r})"
                     )
@@ -1704,43 +2564,102 @@ class WatcherManager:
                     # minutes.  If the scan times out we skip this cycle and retry
                     # on the next tick — the baseline is preserved so we will still
                     # catch any deletion once the copy finishes and the scan succeeds.
-                    _scan_cancel = threading.Event()
-                    _scan_result: dict = {}
+                    # One poll scan at a time, process-wide (see _POLL_SCAN_GATE).
+                    if not _acquire_poll_scan_gate(stop_event):
+                        return
+                    try:
+                        _scan_cancel = _CancelOnStopOrBackup(
+                            threading.Event(), _backup_engine_mod.is_backup_running)
+                        _scan_result: dict = {}
 
-                    def _do_scan_thread():
-                        try:
-                            result = build_snapshot(
-                                path, previous=snap, exclude_patterns=_excl
-                            )
-                            _scan_result["snap"] = result
-                            # Log every file seen in the scan so we can confirm
-                            # whether the SMB server is returning stale/deleted entries
-                            logger.info(
-                                f"[watcher] UNC poll cycle #{_poll_cycle} scan returned "
-                                f"{len(result)} file(s): {sorted(result.keys())} "
-                                f"(watch_id={_callback_id!r})"
-                            )
-                        except Exception as exc:
-                            _scan_result["error"] = exc
+                        # BUG-FIX: bind this cycle's objects as defaults.  The closure
+                        # used to read _scan_result / _scan_cancel / snap / _poll_cycle
+                        # from the enclosing loop, so a scan abandoned after a timeout
+                        # (its cancel raises InterruptedError a moment later) wrote its
+                        # "error" - or a partial snapshot - into the NEXT cycle's
+                        # result dict, making a healthy scan look failed (or feeding
+                        # the diff an incomplete snapshot = phantom deletions).
+                        def _do_scan_thread(_snap=snap, _cancel=_scan_cancel,
+                                            _res=_scan_result, _cycle=_poll_cycle):
+                            try:
+                                result = build_snapshot(
+                                    path, previous=_snap, exclude_patterns=_excl,
+                                    cancel_event=_cancel,
+                                )
+                                _res["snap"] = result
+                                # Log every file seen in the scan so we can confirm
+                                # whether the SMB server is returning stale/deleted entries
+                                # FIX: log only the count.  Previously every file name was
+                                # sorted and written to the INFO log on every 15s poll cycle
+                                # (tens of thousands of names per line on large shares).
+                                logger.info(
+                                    f"[watcher] UNC poll cycle #{_cycle} scan returned "
+                                    f"{len(result)} file(s) "
+                                    f"(watch_id={_callback_id!r})"
+                                )
+                            except Exception as exc:
+                                _res["error"] = exc
 
-                    _scan_thread = threading.Thread(target=_do_scan_thread, daemon=True,
-                                                    name=f"poll-scan-{watch_id}")
-                    _scan_thread.start()
-                    logger.info(
-                        f"[watcher] UNC poll cycle #{_poll_cycle} scan thread started for {path} "
-                        f"(watch_id={_callback_id!r})"
-                    )
-                    # Give the scan up to 60s.  For 1-file shares this is generous;
-                    # for large shares it may occasionally time out under heavy SMB
-                    # load, but we will retry on the next 15s cycle.
-                    _scan_thread.join(timeout=60)
-
-                    if _scan_thread.is_alive():
-                        logger.warning(
-                            f"[watcher] UNC poll scan timed out after 60s for {path} "
-                            f"— skipping this cycle, baseline preserved for next tick"
+                        _scan_thread = threading.Thread(target=_do_scan_thread, daemon=True,
+                                                        name=f"poll-scan-{watch_id}")
+                        _scan_thread.start()
+                        logger.debug(
+                            f"[watcher] UNC poll cycle #{_poll_cycle} scan thread started for {path} "
+                            f"(watch_id={_callback_id!r})"
                         )
-                        continue  # do NOT advance snap; retry next cycle
+                        # Give the scan up to 60s.  For 1-file shares this is generous;
+                        # for large shares it may occasionally time out under heavy SMB
+                        # load, but we will retry on the next 15s cycle.
+                        # FIX: the limit used to be a fixed 60 s.  A share that takes
+                        # longer than that to list (90k files over 100 Mbps) could
+                        # NEVER finish a scan, so the poll watcher never saw a change
+                        # and re-walked the share from scratch every few minutes for
+                        # nothing.  The limit now grows after each timeout (up to
+                        # 30 min) and follows the real duration once a scan finishes.
+                        # It is waited out in 1 s slices so stopping the watch is
+                        # still immediate.
+                        _scan_t0 = time.monotonic()
+                        _scan_deadline = _scan_t0 + _scan_timeout
+                        while (_scan_thread.is_alive()
+                               and time.monotonic() < _scan_deadline
+                               and not stop_event.is_set()
+                               and not _scan_cancel.is_set()):
+                            _scan_thread.join(timeout=1.0)
+                        if stop_event.is_set():
+                            _scan_cancel.set()
+                            return
+                        if _scan_cancel.is_set():
+                            # A backup started while this scan was walking: yield the
+                            # SMB link to it.  Baseline kept; the first scan after the
+                            # backup picks up whatever changed.  Not counted as a
+                            # failure (no back-off, no timeout growth).
+                            logger.info(
+                                f"[watcher] UNC poll cycle #{_poll_cycle}: backup started - "
+                                f"scan of {path} abandoned (watch_id={_callback_id!r})")
+                            continue
+
+                        if _scan_thread.is_alive():
+                            # FIX: stop the abandoned scan.  Previously the thread kept
+                            # running (up to 2h on UNC paths) while a new scan started
+                            # every 15s, piling up full-share scans that competed with
+                            # the backup copy on the same SMB server.
+                            _scan_cancel.set()
+                            logger.warning(
+                                f"[watcher] UNC poll scan timed out after {_scan_timeout:.0f}s for {path} "
+                                f"— skipping this cycle, baseline preserved for next tick"
+                            )
+                            _scan_backoff = min(300, max(30, _scan_backoff * 2))
+                            _scan_timeout = min(_POLL_SCAN_TIMEOUT_MAX_S, _scan_timeout * 2)
+                            continue  # do NOT advance snap; retry next cycle
+                        _scan_took = time.monotonic() - _scan_t0
+                        # Rest in proportion to the scan: a share that takes 2 min to
+                        # list is re-scanned every ~4-6 min, not every 15 s.
+                        _scan_backoff = _poll_rest_after_scan(_scan_took)
+                        _scan_timeout = max(_POLL_SCAN_TIMEOUT_MIN_S,
+                                            min(_POLL_SCAN_TIMEOUT_MAX_S,
+                                                _scan_took * 3))
+                    finally:
+                        _POLL_SCAN_GATE.release()
 
                     if "error" in _scan_result:
                         logger.warning(
@@ -1750,6 +2669,20 @@ class WatcherManager:
                         continue
 
                     new_snap = _scan_result["snap"]
+                    # An empty result for a root that no longer exists is an
+                    # outage, not "every file was deleted": keep the baseline.
+                    if scan_means_share_offline(snap, new_snap, path=path):
+                        if not _offline_poll_logged:
+                            logger.warning(
+                                f"[watcher] UNC poll: {path} is not reachable - "
+                                f"skipping cycles, baseline of {len(snap)} file(s) "
+                                f"preserved (watch_id={_callback_id!r})")
+                            _offline_poll_logged = True
+                        continue
+                    if _offline_poll_logged:
+                        logger.info(f"[watcher] UNC poll: {path} is reachable again "
+                                    f"(watch_id={_callback_id!r})")
+                        _offline_poll_logged = False
                     # Use size_only=True for ALL poll watches — both destination-folder
                     # watches (where robocopy mtime drift is well-known) and regular
                     # source watches (where the first post-backup diff sees the same
@@ -1768,66 +2701,38 @@ class WatcherManager:
                     if changes:
                         logger.info(
                             f"[watcher] UNC poll found {len(changes)} change(s) for "
-                            f"watch_id={_callback_id!r}: {[(c['type'], c['path']) for c in changes]}"
+                            f"watch_id={_callback_id!r}: {_fmt_changes(changes)}"
                         )
-                    # Debug: show files present in BOTH snapshots that were NOT
-                    # flagged as changed — helps diagnose missed modifications.
+                    # Per-file diagnostics, bounded (see _POLL_DIAG_* above).  The
+                    # list of every unchanged file that used to be logged here is
+                    # gone for big shares: it cost O(files x changes) and a
+                    # multi-megabyte log line per cycle.
                     if not _is_dest_poll:
-                        _unchanged_common = [
-                            (rel,
-                             snap[rel].get("size"), snap[rel].get("mtime"),
-                             new_snap[rel].get("size"), new_snap[rel].get("mtime"))
-                            for rel in snap
-                            if rel in new_snap
-                            and not any(c["path"] == rel for c in changes)
-                        ]
-                        if _unchanged_common:
-                            logger.info(
-                                f"[watcher] UNC poll cycle #{_poll_cycle} UNCHANGED "
-                                f"(in both snapshots, not flagged as modified) "
-                                f"watch_id={_callback_id!r}: "
-                                + "; ".join(
-                                    f"{r}(old_size={os_},{om_} → new_size={ns_},{nm_})"
-                                    for r, os_, om_, ns_, nm_ in _unchanged_common
-                                )
-                            )
+                        logger.debug(
+                            f"[watcher] UNC poll cycle #{_poll_cycle} {len(new_snap)} file(s) "
+                            f"tracked, {len(changes)} flagged (watch_id={_callback_id!r})"
+                        )
 
                     # WARNING-level per-cycle status for Office files so this
                     # survives log truncation.  Shows mtime/size comparison and
                     # whether the file was detected as changed, unchanged, added,
-                    # or absent — critical for diagnosing missed xlsx modifications.
-                    import os as _os_office
-                    _OFFICE_EXTS = {'.xlsx', '.xls', '.docx', '.doc', '.pptx',
-                                    '.ppt', '.xlsm', '.xlsb', '.docm', '.pptm'}
-                    for _o_rel in sorted(set(list(snap.keys()) + list(new_snap.keys()))):
-                        if _os_office.path.splitext(_o_rel)[1].lower() not in _OFFICE_EXTS:
-                            continue
-                        _o_old = snap.get(_o_rel)
-                        _o_new = new_snap.get(_o_rel)
-                        _o_change_type = next(
-                            (c["type"] for c in changes if c["path"] == _o_rel), None
-                        )
-                        if _o_old is None and _o_new is None:
-                            continue
-                        # Build old/new strings without backslashes inside f-expr
-                        # (Python <3.12 does not allow backslash in f-string exprs)
-                        if _o_old is None:
-                            _o_old_str = "ABSENT"
-                        else:
-                            _o_old_str = "size=%s,mtime=%s" % (
-                                _o_old.get("size"), _o_old.get("mtime"))
-                        if _o_new is None:
-                            _o_new_str = "ABSENT"
-                        else:
-                            _o_new_str = "size=%s,mtime=%s" % (
-                                _o_new.get("size"), _o_new.get("mtime"))
-                        _o_status = (
-                            _o_change_type.upper() if _o_change_type else "UNCHANGED"
-                        )
+                    # or absent - critical for diagnosing missed xlsx modifications.
+                    _office_rows = _poll_office_diag(snap, new_snap, changes)
+                    for _o_rel, _o_old, _o_new, _o_status in _office_rows[:_POLL_DIAG_MAX_LINES]:
+                        _o_old_str = "ABSENT" if _o_old is None else "size=%s,mtime=%s" % (
+                            _o_old.get("size"), _o_old.get("mtime"))
+                        _o_new_str = "ABSENT" if _o_new is None else "size=%s,mtime=%s" % (
+                            _o_new.get("size"), _o_new.get("mtime"))
                         logger.warning(
                             f"[watcher] UNC poll cycle #{_poll_cycle} OFFICE FILE "
                             f"watch_id={_callback_id!r} file={_o_rel!r}: "
                             f"old={_o_old_str} → new={_o_new_str} status={_o_status}"
+                        )
+                    if len(_office_rows) > _POLL_DIAG_MAX_LINES:
+                        logger.warning(
+                            f"[watcher] UNC poll cycle #{_poll_cycle} OFFICE FILE: "
+                            f"{len(_office_rows) - _POLL_DIAG_MAX_LINES} more Office file(s) "
+                            f"not listed (watch_id={_callback_id!r})"
                         )
 
                     for c in changes:
@@ -1857,8 +2762,9 @@ class WatcherManager:
 
                         with _lock:
                             bucket = _pending.setdefault(_callback_id, [])
-                            _pending[_callback_id] = [e for e in bucket if e["path"] != full_path]
+                            _pending[_callback_id] = _pending_without(bucket, full_path)
                             _pending[_callback_id].append(entry)
+                            _cap_pending_locked(_callback_id)
 
                             if entry["type"] == "deleted":
                                 logger.warning(
@@ -1972,7 +2878,6 @@ class WatcherManager:
                             # AFTER attribution to avoid blank user/machine rows.
                             if config_manager is not None and not _defer_history_to_app:
                                 try:
-                                    history = config_manager.load_history()
                                     history_entry = {
                                         "type":             entry["type"],
                                         "path":             entry["path"],
@@ -1982,11 +2887,13 @@ class WatcherManager:
                                         "detection_source": entry["detection_source"],
                                         "watch_id":         _callback_id,
                                     }
-                                    history.append(history_entry)
                                     logger.info(f"[watcher] UNC poll cycle #{_poll_cycle} persisting to history: {history_entry}")
-                                    if len(history) > 5000:
-                                        history = history[-5000:]
-                                    config_manager.save_history(history)
+                                    # Shared helper: same lock and strict read as
+                                    # the real-time handlers.  Two unsynchronised
+                                    # read-modify-writes lost rows, and an
+                                    # unreadable file was replaced by "[] + one row".
+                                    from handlers.base import append_history_rows
+                                    append_history_rows(config_manager, [history_entry])
                                     if entry["type"] == "deleted":
                                         logger.warning(
                                             f"[watcher] POLL wrote deletion to history: "
@@ -2033,7 +2940,7 @@ class WatcherManager:
                     if changes:
                         logger.info(
                             f"[watcher] UNC poll cycle #{_poll_cycle} CHANGES DISPATCHED: "
-                            f"{[(c['type'], c['path']) for c in changes]} "
+                            f"{_fmt_changes(changes)} "
                             f"(watch_id={_callback_id!r})"
                         )
                     else:

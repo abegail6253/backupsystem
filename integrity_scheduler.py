@@ -189,13 +189,14 @@ class IntegrityWorker(QThread):
 
             # Stamp the watch with the check time regardless of pass/fail
             # so the scheduler knows it ran and doesn't immediately re-fire.
+            # Only this one field is written, and on a FRESH copy under the
+            # config lock: the integrity check above can take minutes, and
+            # saving a whole config loaded around it could overwrite settings
+            # the user saved meanwhile.
             try:
-                cfg_live = config_manager.load()
-                for w in cfg_live.get("watches", []):
-                    if w["id"] == job["watch_id"]:
-                        w["last_integrity_check"] = datetime.now().isoformat()
-                        break
-                config_manager.save(cfg_live)
+                config_manager.update_watch_fields(
+                    job["watch_id"],
+                    last_integrity_check=datetime.now().isoformat())
             except Exception as exc:
                 logger.warning("Could not stamp last_integrity_check: %s", exc)
 
@@ -335,9 +336,17 @@ class IntegrityScheduler:
             return
 
         # Don't start a new run if one is already in progress.
-        if self._worker and self._worker.isRunning():
-            logger.debug("IntegrityScheduler: worker still running — skipping tick")
-            return
+        # The finished worker is scheduled for deleteLater(); touching its
+        # wrapper afterwards raises RuntimeError ("wrapped C/C++ object has been
+        # deleted") which, inside a QTimer slot, can abort the whole app.
+        if self._worker is not None:
+            try:
+                if self._worker.isRunning():
+                    logger.debug("IntegrityScheduler: worker still running — skipping tick")
+                    return
+            except RuntimeError:
+                pass
+            self._worker = None
 
         # Check disk space regardless of whether integrity checks are enabled
         self.check_disk_space()
@@ -351,7 +360,13 @@ class IntegrityScheduler:
         if not force and not cfg.get("integrity_check_enabled", False):
             return
 
-        interval_days = int(cfg.get("integrity_check_interval_days", 7))
+        try:
+            interval_days = int(cfg.get("integrity_check_interval_days", 7))
+        except (TypeError, ValueError):
+            interval_days = 7   # a bad value must not abort every tick
+        # 0 or a negative value (hand-edited config) would make every watch due on
+        # every 30-minute tick; the UI spin box never goes below 1 day either.
+        interval_days = max(1, interval_days)
         now = datetime.now()
         jobs: list[dict] = []
 
@@ -382,9 +397,13 @@ class IntegrityScheduler:
             if not force and last_check_str:
                 try:
                     last_check = datetime.fromisoformat(last_check_str)
-                    if now - last_check < timedelta(days=interval_days):
+                    if last_check.tzinfo is not None:
+                        last_check = last_check.astimezone().replace(tzinfo=None)
+                    # A stamp in the FUTURE (clock moved back) would otherwise
+                    # keep the watch "not due" until that time is reached.
+                    if last_check <= now < last_check + timedelta(days=interval_days):
                         continue  # Not due yet
-                except ValueError:
+                except (ValueError, TypeError):
                     pass  # Malformed timestamp → treat as never checked
 
             # Find the most recent backup directory for this watch.
@@ -421,15 +440,33 @@ class IntegrityScheduler:
         self._worker = IntegrityWorker(jobs, cfg, parent=self._parent)
         self._worker.watch_done.connect(self._bridge.watch_result)
         self._worker.finished.connect(self._bridge.run_finished)
-        self._worker.finished.connect(self._worker.deleteLater)
+        self._worker.finished.connect(self._on_worker_finished)
         self._worker.start()
+
+    def _on_worker_finished(self, _summary=None):
+        """Release the finished worker.
+
+        IntegrityWorker.finished is a custom signal emitted from INSIDE run(),
+        i.e. before the thread has fully stopped.  Connecting it straight to
+        deleteLater() could destroy the QThread while it was still unwinding
+        ("QThread: Destroyed while thread is still running").  Wait for the
+        thread to end first, then drop our reference and delete it.
+        """
+        worker, self._worker = self._worker, None
+        if worker is None:
+            return
+        try:
+            worker.wait(5000)
+            worker.deleteLater()
+        except RuntimeError:
+            pass   # already deleted
 
 
 def _resolve_dest(watch: dict, cfg: dict) -> str:
     """Return the effective local destination path for a watch.
 
     Per-watch ``destination`` overrides the global value.  Remote
-    destinations (SFTP, FTP, WebDAV, rclone, Google Drive) store their
+    destinations (SFTP, FTP, rclone, Google Drive) store their
     backups locally first; the local path is what validate_backup needs.
     """
     # Per-watch destination overrides global destination

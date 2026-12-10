@@ -142,7 +142,7 @@ class TestSendEmailNotification(unittest.TestCase):
         mock_smtp = MagicMock()
         mock_smtp.__enter__ = lambda s: mock_smtp
         mock_smtp.__exit__ = MagicMock(return_value=False)
-        mock_smtp.has_extn.return_value = False
+        mock_smtp.has_extn.return_value = True      # normal server: STARTTLS offered
         mock_smtp.login.side_effect = smtplib.SMTPAuthenticationError(535, b"Bad credentials")
         mock_smtp_cls.return_value = mock_smtp
 
@@ -157,7 +157,7 @@ class TestSendEmailNotification(unittest.TestCase):
         mock_smtp = MagicMock()
         mock_smtp.__enter__ = lambda s: mock_smtp
         mock_smtp.__exit__ = MagicMock(return_value=False)
-        mock_smtp.has_extn.return_value = False
+        mock_smtp.has_extn.return_value = True      # normal server: STARTTLS offered
         mock_smtp_cls.return_value = mock_smtp
 
         result = notification_utils.send_email_notification(
@@ -270,7 +270,7 @@ class TestTestWebhook(unittest.TestCase):
             mock_smtp = MagicMock()
             mock_smtp.__enter__ = lambda s: mock_smtp
             mock_smtp.__exit__ = MagicMock(return_value=False)
-            mock_smtp.has_extn.return_value = False
+            mock_smtp.has_extn.return_value = True      # normal server: STARTTLS offered
             mock_smtp_cls.return_value = mock_smtp
 
             cfg = {

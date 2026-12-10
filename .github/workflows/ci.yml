@@ -5,8 +5,36 @@ on:
     branches: ["**"]
   pull_request:
     branches: ["**"]
+  schedule:
+    - cron: "0 3 * * 1"      # Mondays 03:00 UTC: random-order run
+  workflow_dispatch:
 
 jobs:
+  # ── Lint ──────────────────────────────────────────────────────────────────
+  # Bug-finding rules only (undefined names, redefinitions, syntax errors);
+  # the rule set lives in pyproject.toml ([tool.ruff.lint]).
+  lint:
+    name: lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff
+        run: pip install "ruff>=0.6"
+
+      - name: Run ruff
+        run: ruff check .
+
+      # A 0-byte tests/test_backup_engine.py once shipped unnoticed.
+      - name: Check for empty source files / test modules without tests
+        run: python scripts/check_repo_hygiene.py
+
   # ── Headless tests ────────────────────────────────────────────────────────
   # Covers the backup engine, API server, CLI, config, credential store,
   # encryption, transport utils, watcher, integrity scheduler, notification
@@ -39,7 +67,7 @@ jobs:
         # backup_engine, watcher, transport_utils, etc. import cleanly.
         # cryptography is a soft dep — tests skip gracefully if absent.
         run: |
-          pip install cryptography paramiko smbprotocol requests
+          pip install cryptography paramiko smbprotocol requests "watchdog>=3.0.0,<5.0" pyftpdlib
           pip install pytest pytest-cov
 
       - name: Run headless tests
@@ -147,6 +175,69 @@ jobs:
           retention-days: 7
 
 
+  # ── Desktop tests: whole suite, ONE process, real PyQt6 ───────────────────
+  # Some failures only appear when test files share a process (the first module
+  # to import desktop_app decides whether later tests see Qt stubs or real Qt),
+  # so this runs everything in a single pytest process, like a developer would.
+  # QT_QPA_PLATFORM=offscreen lets real PyQt6 load without a display.
+  desktop:
+    name: desktop (single process, real PyQt6) – Python 3.12
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements_desktop.txt -r requirements_api.txt
+          pip install pytest pytest-cov pyftpdlib
+
+      - name: Run the full suite in one process
+        env:
+          QT_QPA_PLATFORM: offscreen
+          BACKUPSYS_API_KEY: "ci-dummy-key-do-not-use-in-production"
+          BACKUPSYS_DB_PATH: ":memory:"
+        # test_build_exe.py needs PyInstaller and has its own job above.
+        run: pytest tests/ --ignore=tests/test_build_exe.py --tb=short -q
+
+  # ── Randomised order (weekly + on demand) ─────────────────────────────────
+  # Catches the next test that only passes because of the order files run in.
+  # The seed is printed in the log; reproduce with  pytest -p randomly -p no:cacheprovider --randomly-seed=<n>
+  random-order:
+    name: random order (weekly)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements_desktop.txt -r requirements_api.txt
+          pip install pytest pytest-cov pyftpdlib pytest-randomly
+
+      - name: Run the full suite in random order
+        env:
+          QT_QPA_PLATFORM: offscreen
+          BACKUPSYS_API_KEY: "ci-dummy-key-do-not-use-in-production"
+          BACKUPSYS_DB_PATH: ":memory:"
+        run: pytest tests/ --ignore=tests/test_build_exe.py --tb=short -q -p randomly
+
+
   # The app is primarily a Windows tool.  Windows-specific modules (winreg,
   # pywin32, VSS, metered-connection detection) are mocked in the test suite,
   # but running on a real Windows runner catches path-separator bugs, packaging
@@ -177,18 +268,31 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install cryptography paramiko smbprotocol requests flask flask-cors gunicorn werkzeug
+          pip install cryptography paramiko smbprotocol requests "watchdog>=3.0.0,<5.0" pyftpdlib flask flask-cors gunicorn werkzeug
           pip install pytest pytest-cov
 
       - name: Run Windows-subset tests
         env:
           BACKUPSYS_API_KEY: "ci-dummy-key-do-not-use-in-production"
           BACKUPSYS_DB_PATH: ":memory:"
+        # The default shell on Windows runners is PowerShell, where cmd's "^"
+        # line continuation does not exist (every line became its own command).
+        run: >-
+          pytest tests/
+          --ignore=tests/test_build_exe.py
+          --ignore=tests/test_desktop_app.py
+          --ignore=tests/test_desktop_app_theme.py
+          --ignore=tests/test_setup_wizard.py
+          --tb=short -q
+
+      # The job above pins watchdog<5 but pyproject.toml lets users install any
+      # newer release, and the Windows backend (ReadDirectoryChangesW) is the
+      # one that matters for real-time detection.  Re-run the watcher / handler
+      # tests against the newest watchdog so a behaviour change there shows up.
+      - name: Watcher tests with the newest watchdog
+        env:
+          BACKUPSYS_API_KEY: "ci-dummy-key-do-not-use-in-production"
+          BACKUPSYS_DB_PATH: ":memory:"
         run: |
-          pytest tests/ ^
-            --ignore=tests/test_build_exe.py ^
-            --ignore=tests/test_desktop_app.py ^
-            --ignore=tests/test_desktop_app_theme.py ^
-            --ignore=tests/test_setup_wizard.py ^
-            --tb=short ^
-            -q
+          pip install -U watchdog
+          pytest tests/test_watcher.py tests/test_watcher_real_fs.py tests/test_handlers_regressions.py tests/test_full_scan_safety_net.py --tb=short -q

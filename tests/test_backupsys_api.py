@@ -9,15 +9,12 @@ Covers:
   - /backup/event   (ingestion, rate-limit, size guard, rolling cap)
   - /backup/events  (list with limit / status / machine_id filters, ordering)
   - /admin/stats
-  - /otp/request    (rate-limit, window reset, lockout)
-  - /otp/verify     (success, wrong OTP, expiry, lockout, case-insensitive)
+  - /otp/*          (removed: must stay 404)
   - /backup/upload  (multipart, path traversal)
-  - /manifest       (file listing, missing dir)
-  - /files/<path>   (serve file, missing file)
   - /dashboard      (HTML rendering)
   - Database migration (_init_db idempotency, machine_id column on old schema)
   - Helpers: _safe_path, _fmt_bytes, _compute_sig, _verify_sig,
-             _generate_otp, _hash_otp, _event_rate_limit_check
+             _event_rate_limit_check
 """
 
 from __future__ import annotations
@@ -131,33 +128,6 @@ class TestVerifySig:
         body = b"test"
         sig = _sig(body).upper()
         assert api._verify_sig(body, sig) is True
-
-
-class TestGenerateOtp:
-    def test_correct_length(self):
-        otp = api._generate_otp()
-        assert len(otp) == api.OTP_LENGTH
-
-    def test_only_alphanumeric(self):
-        for _ in range(10):
-            otp = api._generate_otp()
-            assert otp.isalnum() and otp == otp.upper()
-
-    def test_randomness(self):
-        otps = {api._generate_otp() for _ in range(20)}
-        assert len(otps) > 1
-
-
-class TestHashOtp:
-    def test_is_sha256_hex(self):
-        h = api._hash_otp("ABCD1234")
-        assert len(h) == 64 and all(c in "0123456789abcdef" for c in h)
-
-    def test_deterministic(self):
-        assert api._hash_otp("X") == api._hash_otp("X")
-
-    def test_different_inputs_differ(self):
-        assert api._hash_otp("A") != api._hash_otp("B")
 
 
 class TestFmtBytes:
@@ -557,173 +527,6 @@ class TestAdminStats:
         assert "ts" in data
 
 
-# ─── /otp/request ─────────────────────────────────────────────────────────────
-
-class TestOtpRequest:
-    def _post(self, client, key=_TEST_KEY):
-        body = b"{}"
-        return client.post("/otp/request",
-                           data=body,
-                           headers={**_auth_headers(body, key),
-                                    "Content-Type": "application/json"})
-
-    def test_first_request_returns_200(self, client):
-        r = self._post(client)
-        assert r.status_code == 200
-        data = json.loads(r.data)
-        assert data["ok"] is True
-        assert "expires_in" in data
-
-    def test_otp_not_returned_in_body(self, client):
-        """OTP value must NOT be in the response body (security requirement)."""
-        r = self._post(client)
-        body_str = r.data.decode()
-        # Check no 8-char uppercase+digit string that looks like an OTP is present
-        assert "otp" not in body_str.lower() or "ok" in body_str.lower()
-
-    def test_rate_limit_on_second_request(self, client):
-        self._post(client)
-        r = self._post(client)
-        assert r.status_code == 429
-        data = json.loads(r.data)
-        assert "retry_in" in data
-
-    def test_no_auth_returns_401(self, client):
-        assert client.post("/otp/request").status_code == 401
-
-    def test_lockout_prevents_new_otp(self, client, _isolated_db):
-        """An IP that is locked out cannot request a new OTP."""
-        with api.app.app_context():
-            db = sqlite3.connect(str(api.DB_PATH))
-            db.execute("""INSERT OR REPLACE INTO otp_state
-                          (ip, otp_hash, issued_at, attempts, locked_until)
-                          VALUES (?, ?, ?, ?, ?)""",
-                       ("127.0.0.1", None, None, 5, time.time() + 900))
-            db.commit()
-            db.close()
-        r = self._post(client)
-        assert r.status_code == 429
-        assert json.loads(r.data)["locked"] is True
-
-    def test_rate_limit_resets_after_window(self, client, monkeypatch):
-        """After OTP_RATE_LIMIT_SEC passes, a new OTP request must succeed."""
-        monkeypatch.setattr(api, "OTP_RATE_LIMIT_SEC", 0)
-        self._post(client)           # first request
-        r = self._post(client)       # immediately again — window is 0 s so it's allowed
-        assert r.status_code == 200
-
-
-# ─── /otp/verify ──────────────────────────────────────────────────────────────
-
-class TestOtpVerify:
-    def _request_otp(self, client) -> str:
-        """Issue an OTP via the API and return the raw OTP by reading the DB."""
-        body = b"{}"
-        client.post("/otp/request",
-                    data=body,
-                    headers={**_auth_headers(body), "Content-Type": "application/json"})
-        # The OTP is stored hashed; we need to re-generate via the DB's hash
-        # Instead, patch _generate_otp to a known value
-        return None  # caller must use the patched value
-
-    def _verify(self, client, otp_value: str):
-        payload = {"otp": otp_value}
-        return _json_post(client, "/otp/verify", payload)
-
-    def test_correct_otp_returns_200(self, client):
-        known_otp = "AAAABBBB"
-        with patch.object(api, "_generate_otp", return_value=known_otp):
-            body = b"{}"
-            client.post("/otp/request",
-                        data=body,
-                        headers={**_auth_headers(body),
-                                  "Content-Type": "application/json"})
-        r = self._verify(client, known_otp)
-        assert r.status_code == 200
-        assert json.loads(r.data)["ok"] is True
-
-    def test_wrong_otp_returns_400(self, client):
-        known_otp = "AAAABBBB"
-        with patch.object(api, "_generate_otp", return_value=known_otp):
-            body = b"{}"
-            client.post("/otp/request",
-                        data=body,
-                        headers={**_auth_headers(body),
-                                  "Content-Type": "application/json"})
-        r = self._verify(client, "WRONGOTP")
-        assert r.status_code == 400
-        data = json.loads(r.data)
-        assert data["ok"] is False
-        assert "attempts_left" in data
-
-    def test_no_otp_on_record_returns_400(self, client):
-        r = self._verify(client, "ABCD1234")
-        assert r.status_code == 400
-        assert json.loads(r.data)["ok"] is False
-
-    def test_missing_otp_field_returns_400(self, client):
-        body = json.dumps({}).encode()
-        headers = {**_auth_headers(body), "Content-Type": "application/json"}
-        r = client.post("/otp/verify", data=body, headers=headers)
-        assert r.status_code == 400
-
-    def test_expired_otp_returns_400(self, client, _isolated_db):
-        known_otp = "EXPIR123"
-        with api.app.app_context():
-            db = sqlite3.connect(str(api.DB_PATH))
-            db.execute("""INSERT OR REPLACE INTO otp_state
-                          (ip, otp_hash, issued_at, attempts, locked_until)
-                          VALUES (?, ?, ?, ?, ?)""",
-                       ("127.0.0.1",
-                        api._hash_otp(known_otp),
-                        time.time() - api.OTP_TTL_SEC - 10,
-                        0, 0))
-            db.commit()
-            db.close()
-        r = self._verify(client, known_otp)
-        assert r.status_code == 400
-        assert "expired" in json.loads(r.data)["error"].lower()
-
-    def test_lockout_after_max_attempts(self, client):
-        known_otp = "LOCK5678"
-        with patch.object(api, "_generate_otp", return_value=known_otp):
-            body = b"{}"
-            client.post("/otp/request",
-                        data=body,
-                        headers={**_auth_headers(body),
-                                  "Content-Type": "application/json"})
-        for _ in range(api.OTP_MAX_ATTEMPTS - 1):
-            self._verify(client, "WRONGVAL")
-        r = self._verify(client, "WRONGVAL")
-        assert r.status_code == 429
-        assert json.loads(r.data)["locked"] is True
-
-    def test_correct_otp_clears_state(self, client, _isolated_db):
-        """After a successful verify the OTP is consumed — a second verify fails."""
-        known_otp = "ONCEONL1"
-        with patch.object(api, "_generate_otp", return_value=known_otp):
-            body = b"{}"
-            client.post("/otp/request",
-                        data=body,
-                        headers={**_auth_headers(body),
-                                  "Content-Type": "application/json"})
-        assert self._verify(client, known_otp).status_code == 200
-        assert self._verify(client, known_otp).status_code == 400
-
-    def test_case_insensitive_otp(self, client):
-        """Lowercase submission of an uppercase OTP must still pass."""
-        known_otp = "ABCD1234"
-        with patch.object(api, "_generate_otp", return_value=known_otp):
-            body = b"{}"
-            client.post("/otp/request",
-                        data=body,
-                        headers={**_auth_headers(body),
-                                  "Content-Type": "application/json"})
-        r = self._verify(client, known_otp.lower())
-        assert r.status_code == 200
-        assert json.loads(r.data)["ok"] is True
-
-
 # ─── /backup/upload ───────────────────────────────────────────────────────────
 
 class TestBackupUpload:
@@ -782,86 +585,12 @@ class TestBackupUpload:
         r = self._upload(client, filename="a/b.txt", backup_dir="mybkp")
         assert "mybkp/a/b.txt" in json.loads(r.data)["stored"]
 
-
-# ─── /manifest ────────────────────────────────────────────────────────────────
-
-class TestManifest:
-    def _make_backup_dir(self, name="bkp_001"):
-        bd = api.FILES_DIR / name
-        bd.mkdir(parents=True, exist_ok=True)
-        (bd / "file1.txt").write_bytes(b"aaa")
-        (bd / "sub" / "file2.bin").parent.mkdir(exist_ok=True)
-        (bd / "sub" / "file2.bin").write_bytes(b"bbbb")
-        return bd
-
-    def _get(self, client, backup_dir):
-        return client.get(f"/manifest?backup_dir={backup_dir}",
-                          headers=_auth_headers())
-
-    def test_returns_file_list(self, client, _isolated_db):
-        self._make_backup_dir("bkp_test")
-        r = self._get(client, "bkp_test")
-        assert r.status_code == 200
-        data = json.loads(r.data)
-        assert data["backup_dir"] == "bkp_test"
-        paths = [f["path"] for f in data["files"]]
-        assert any("file1.txt" in p for p in paths)
-        assert any("file2.bin" in p for p in paths)
-
-    def test_file_size_included(self, client, _isolated_db):
-        self._make_backup_dir("bkp_sz")
-        data = json.loads(self._get(client, "bkp_sz").data)
-        for f in data["files"]:
-            assert "size" in f and isinstance(f["size"], int)
-
-    def test_missing_backup_dir_returns_404(self, client):
-        r = self._get(client, "nonexistent_backup")
-        assert r.status_code == 404
-
-    def test_missing_param_returns_400(self, client):
-        r = client.get("/manifest", headers=_auth_headers())
-        assert r.status_code == 400
-
-    def test_no_auth_returns_401(self, client):
-        assert client.get("/manifest?backup_dir=x").status_code == 401
-
-    def test_path_traversal_blocked(self, client):
-        r = self._get(client, "../../../etc")
-        assert r.status_code in (400, 404)
-
-
-# ─── /files/<path> ────────────────────────────────────────────────────────────
-
-class TestServeFile:
-    def _make_file(self, rel="bkp/data.txt", content=b"file bytes"):
-        dest = api.FILES_DIR / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(content)
-
-    def _get(self, client, path):
-        return client.get(f"/files/{path}", headers=_auth_headers())
-
-    def test_serves_existing_file(self, client, _isolated_db):
-        self._make_file("bkp001/hello.txt", b"world")
-        r = self._get(client, "bkp001/hello.txt")
-        assert r.status_code == 200
-        assert r.data == b"world"
-
-    def test_missing_file_returns_404(self, client):
-        r = self._get(client, "ghost/file.txt")
-        assert r.status_code == 404
-
-    def test_content_type_is_octet_stream(self, client, _isolated_db):
-        self._make_file("bkp/bin.dat", b"\x00\x01")
-        r = self._get(client, "bkp/bin.dat")
-        assert "octet-stream" in r.content_type
-
-    def test_no_auth_returns_401(self, client):
-        assert client.get("/files/anything").status_code == 401
-
-    def test_path_traversal_blocked(self, client):
-        r = self._get(client, "../../etc/passwd")
-        assert r.status_code in (400, 404)
+    def test_filename_resolving_to_the_backup_folder_is_400_not_500(self, client):
+        # "." / "sub/.." / ".." resolve to an existing folder, not a file.
+        for fn in (".", "sub/..", ".."):
+            self._upload(client, filename="x.txt", backup_dir="bkp_dir")  # creates the folder
+            r = self._upload(client, filename=fn, backup_dir="bkp_dir")
+            assert r.status_code == 400, (fn, r.status_code)
 
 
 # ─── /dashboard ───────────────────────────────────────────────────────────────
@@ -930,7 +659,7 @@ class TestRequireAuth:
         headers = {**_auth_headers(body),
                    "Content-Type": "application/json",
                    "X-Forwarded-For": "203.0.113.1, 10.0.0.1"}
-        r = client.post("/otp/request", data=body, headers=headers)
+        r = client.post("/ping", data=body, headers=headers)
         # Just verify it doesn't crash — 200 or 429 is fine
         assert r.status_code in (200, 429)
 
@@ -938,21 +667,18 @@ class TestRequireAuth:
 # ─── Database helper unit tests ───────────────────────────────────────────────
 
 class TestDbHelpers:
-    def test_upsert_otp_state_insert(self, _isolated_db):
-        with api.app.app_context():
-            db = sqlite3.connect(str(api.DB_PATH))
-            db.row_factory = sqlite3.Row
-            # Use the module functions inside an app context for g
-            # We'll talk directly to SQLite here
-            db.execute("""INSERT INTO otp_state
-                          (ip, otp_hash, issued_at, attempts, locked_until)
-                          VALUES (?, ?, ?, ?, ?)""",
-                       ("1.2.3.4", "hash123", time.time(), 0, 0))
-            db.commit()
-            row = db.execute("SELECT * FROM otp_state WHERE ip=?",
-                             ("1.2.3.4",)).fetchone()
-            assert row["otp_hash"] == "hash123"
-            db.close()
+    def test_leftover_otp_state_table_is_dropped(self, _isolated_db):
+        """The OTP feature was removed; _init_db drops the table older versions made."""
+        db = sqlite3.connect(str(api.DB_PATH))
+        db.execute("CREATE TABLE IF NOT EXISTS otp_state (ip TEXT PRIMARY KEY, otp_hash TEXT)")
+        db.commit()
+        db.close()
+        api._init_db()
+        db = sqlite3.connect(str(api.DB_PATH))
+        tables = {r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        db.close()
+        assert "otp_state" not in tables
 
     def test_init_db_is_idempotent(self, _isolated_db):
         """Calling _init_db twice must not raise."""
@@ -967,7 +693,7 @@ class TestDbHelpers:
 
 class TestDatabaseMigration:
     def test_init_db_creates_all_tables(self, tmp_path, monkeypatch):
-        """Fresh _init_db must create backup_events, otp_state, and api_log."""
+        """Fresh _init_db must create backup_events and api_log (and no otp_state)."""
         db_file = tmp_path / "fresh.db"
         monkeypatch.setattr(api, "DB_PATH", db_file)
         monkeypatch.setattr(api, "FILES_DIR", tmp_path / "files")
@@ -976,7 +702,8 @@ class TestDatabaseMigration:
         tables = {r[0] for r in db.execute(
             "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         db.close()
-        assert {"backup_events", "otp_state", "api_log"}.issubset(tables)
+        assert {"backup_events", "api_log"}.issubset(tables)
+        assert "otp_state" not in tables
 
     def test_init_db_idempotent(self, tmp_path, monkeypatch):
         """Calling _init_db twice must not raise and schema must remain intact."""
@@ -989,7 +716,8 @@ class TestDatabaseMigration:
         tables = {r[0] for r in db.execute(
             "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         db.close()
-        assert {"backup_events", "otp_state", "api_log"}.issubset(tables)
+        assert {"backup_events", "api_log"}.issubset(tables)
+        assert "otp_state" not in tables
 
     def test_machine_id_column_added_to_old_schema(self, tmp_path, monkeypatch):
         """v1.1.7 migration must add machine_id to a pre-existing schema without it."""
@@ -1040,6 +768,26 @@ class TestDatabaseMigration:
             "PRAGMA table_info(backup_events)").fetchall()}
         db.close()
         assert "machine_id" in cols
+
+# --- removed OTP endpoints ------------------------------------------------------
+
+class TestOtpEndpointsRemoved:
+    """/otp/request never delivered a code, so /otp/verify could never succeed.
+    Both endpoints were removed; they must not come back half-built."""
+
+    @pytest.mark.parametrize("path", ["/otp/request", "/otp/verify"])
+    def test_otp_routes_are_gone(self, client, path):
+        # No route may accept POST there (a GET-only catch-all may answer 405).
+        assert not [r for r in api.app.url_map.iter_rules()
+                    if r.rule.startswith("/otp") and "POST" in r.methods]
+        body = b"{}"
+        r = client.post(path, data=body,
+                        headers={**_auth_headers(body), "Content-Type": "application/json"})
+        assert r.status_code in (404, 405)
+
+    def test_no_otp_symbols_left(self):
+        assert not [n for n in dir(api) if "otp" in n.lower()]
+
 
 # ─── /commands/backup — GDrive-awareness tests ────────────────────────────────
 # These tests verify the new dest_type lookup added in the GDrive-awareness fix.

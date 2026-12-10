@@ -314,196 +314,6 @@ def cmd_validate(args, cfg):
     return 1 if any_failed else 0
 
 
-def cmd_restore(args, cfg):
-    """Restore a backup from the CLI — latest or a specific backup ID."""
-    import backup_engine
-
-    watch = args.watch
-    target = args.target.strip() if args.target else None
-    backup_id = args.backup_id.strip() if getattr(args, "backup_id", None) else None
-    full_chain = getattr(args, "full_chain", False)
-    overwrite = not getattr(args, "no_overwrite", False)
-
-    if not target:
-        err("--target <destination-folder> is required.")
-        return 1
-
-    watches = cfg.get("watches", [])
-    w = _resolve_watch(cfg, watch)
-    if not w:
-        err(f"Watch not found: '{watch}'")
-        info("Available watches:")
-        for ww in watches:
-            info(f"  {ww['id']}  {ww['name']}")
-        return 1
-
-    dest_global = cfg.get("destination", "")
-    w_dest = w.get("destination", "").strip() or dest_global
-    encrypt_key = w.get("encrypt_key") or None
-    dest_type   = cfg.get("dest_type", "local")
-
-    head(f"Restore — {w['name']}")
-
-    # ── Remote destinations: download backup index to a temp dir first ────────
-    # (mirrors the GUI's download-then-restore flow; backup_engine.list_backups
-    # and restore_backup only work on local paths)
-    _REMOTE_TYPES = {"sftp", "ftps", "ftp", "webdav", "https", "rclone"}
-    temp_dir = None
-
-    if dest_type in _REMOTE_TYPES:
-        import tempfile as _tmpmod
-        import shutil   as _shutil
-        try:
-            import transport_utils as _tu
-        except ImportError:
-            err("transport_utils module not found — cannot restore from a remote destination.")
-            return 1
-
-        temp_dir = _tmpmod.mkdtemp(prefix="backupsys_restore_")
-        info(f"Downloading backups from {dest_type.upper()} \u2192 {temp_dir} \u2026")
-        try:
-            if dest_type in ("sftp", "ftps"):
-                dl = _tu.download_from_sftp(
-                    w_dest, temp_dir, cfg.get("dest_sftp", {}),
-                    progress_cb=lambda n, fname: print(
-                        f"\r    \u2193 {n} file(s)  {fname[:50]:<50}", end="", flush=True),
-                )
-            elif dest_type == "ftp":
-                dl = _tu.download_from_ftp(
-                    w_dest, temp_dir, cfg.get("dest_ftp", {}),
-                    progress_cb=lambda n, fname: print(
-                        f"\r    \u2193 {n} file(s)  {fname[:50]:<50}", end="", flush=True),
-                )
-            elif dest_type == "webdav":
-                dl = _tu.download_from_webdav(
-                    w_dest, temp_dir, cfg.get("dest_webdav", {}),
-                    progress_cb=lambda n, fname: print(
-                        f"\r    \u2193 {n} file(s)  {fname[:50]:<50}", end="", flush=True),
-                )
-            elif dest_type == "https":
-                dl = _tu.download_from_https(
-                    w_dest, temp_dir, cfg.get("dest_https", {}),
-                    progress_cb=lambda n, fname: print(
-                        f"\r    \u2193 {n} file(s)  {fname[:50]:<50}", end="", flush=True),
-                )
-            elif dest_type == "rclone":
-                dl = _tu.download_from_rclone(
-                    w_dest, temp_dir, cfg.get("dest_rclone", {}))
-            else:
-                dl = {"status": "error", "error": f"Unsupported remote type: {dest_type}"}
-
-            print()  # newline after inline progress
-            if dl.get("status") != "ok":
-                err(f"Download from {dest_type.upper()} failed: "
-                    f"{dl.get('error', 'unknown error')}")
-                _shutil.rmtree(temp_dir, ignore_errors=True)
-                return 1
-
-            info(f"Download complete ({dl.get('downloaded', '?')} file(s)).")
-            w_dest = temp_dir   # point list_backups / restore at the local copy
-
-        except Exception as exc:
-            print()
-            err(f"Download from {dest_type.upper()} failed: {exc}")
-            _shutil.rmtree(temp_dir, ignore_errors=True)
-            return 1
-
-    # ── List backups (local path, or temp dir for remote) ─────────────────────
-    try:
-        backup_list = backup_engine.list_backups(w_dest, watch_id=w["id"])
-    except Exception as e:
-        err(f"Could not list backups: {e}")
-        if temp_dir:
-            import shutil; shutil.rmtree(temp_dir, ignore_errors=True)
-        return 1
-
-    if not backup_list:
-        err(f"No backups found for watch '{w['name']}' at: {w_dest}")
-        if temp_dir:
-            import shutil; shutil.rmtree(temp_dir, ignore_errors=True)
-        return 1
-
-    # Resolve which backup to restore
-    if backup_id:
-        match = next((b for b in backup_list if b.get("id") == backup_id or
-                      b.get("dir", "").endswith(backup_id)), None)
-        if not match:
-            err(f"Backup ID '{backup_id}' not found. Available backups:")
-            for b in backup_list[-10:]:
-                info(f"  {b.get('id', '?')}  {b.get('timestamp', '?')}  "
-                     f"{b.get('size_human', '?')}  {b.get('status', '?')}")
-            return 1
-        chosen = match
-    else:
-        # Use most recent successful backup
-        chosen = next((b for b in reversed(backup_list)
-                       if b.get("status") == "success"), backup_list[-1])
-
-    backup_dir = chosen.get("dir") or chosen.get("path", "")
-    if not backup_dir:
-        err("Could not determine backup directory path.")
-        if temp_dir:
-            import shutil; shutil.rmtree(temp_dir, ignore_errors=True)
-        return 1
-
-    info(f"Backup:  {chosen.get('timestamp', '?')}  "
-         f"({chosen.get('size_human', '?')})  [{chosen.get('id', '?')}]")
-    info(f"Restoring to: {target}")
-    if full_chain:
-        info("Mode: full incremental chain")
-    else:
-        info("Mode: single snapshot")
-    info("(overwrite existing files)" if overwrite else "(skip existing files)")
-
-    def _progress(copied, total, fname, **_):
-        if total > 0 and copied % max(1, total // 10) == 0:
-            pct = int(copied / total * 100)
-            bar = ("\u2588" * (pct // 5)).ljust(20)
-            print(f"\r    [{bar}] {pct:3d}%  {fname[:40]:<40}", end="", flush=True)
-
-    try:
-        try:
-            if full_chain:
-                result = backup_engine.restore_full_chain(
-                    destination=w_dest,
-                    watch_id=w["id"],
-                    target_path=target,
-                    up_to_backup_id=chosen.get("id"),
-                    encrypt_key=encrypt_key,
-                    overwrite=overwrite,
-                    progress_cb=_progress,
-                )
-            else:
-                result = backup_engine.restore_backup(
-                    backup_dir=backup_dir,
-                    target_path=target,
-                    encrypt_key=encrypt_key,
-                    overwrite=overwrite,
-                    progress_cb=_progress,
-                )
-        except Exception as e:
-            print()
-            err(f"Restore failed: {e}")
-            return 1
-
-        print()  # newline after progress bar
-
-        if result.get("ok") or result.get("status") == "success":
-            ok(f"Restored {result.get('files_restored', result.get('restored', '?'))} "
-               f"file(s) to: {target}")
-            if result.get("skipped"):
-                info(f"Skipped: {result['skipped']} file(s) (already up to date)")
-            return 0
-        else:
-            err(f"Restore failed: {result.get('error', 'unknown error')}")
-            return 1
-    finally:
-        # Always remove the temp download dir, whether we succeeded or not
-        if temp_dir:
-            import shutil as _sh
-            _sh.rmtree(temp_dir, ignore_errors=True)
-
-
 def cmd_dryrun(args, cfg):
     head("Dry run — preview changes without copying anything")
 
@@ -954,17 +764,7 @@ def cmd_search(args, cfg):
 # ── Feature 2: CLI helpers for config auto-backup ─────────────────────────────
 
 def cmd_config_backups(args, cfg):
-    """List or restore config.json auto-backups."""
-    if getattr(args, "restore_n", None):
-        n = args.restore_n
-        head(f"Restoring config backup #{n}")
-        result = config_manager.restore_config_backup(n)
-        if result["ok"]:
-            ok(f"config.json restored from backup #{n}. Restart BackupSys to apply.")
-        else:
-            err(f"Restore failed: {result['error']}")
-        return 0 if result["ok"] else 1
-
+    """List config.json auto-backups."""
     head("Config auto-backups")
     backups = config_manager.list_config_backups()
     if not backups:
@@ -980,7 +780,6 @@ def cmd_config_backups(args, cfg):
             f"{b['size'] // 1024} KB" if b["size"] >= 1024 else f"{b['size']} B",
             b["path"],
         ))
-    info(f"\n  To restore:  backupsys_cli config-backups --restore 1")
     return 0
 
 
@@ -1011,7 +810,7 @@ def main():
             "Decrypts each file with the old key and immediately re-encrypts it with\n"
             "the new key in place.  The manifest hashes are updated accordingly.\n\n"
             "IMPORTANT: keep a safe copy of both keys until you have verified that the\n"
-            "rotated backups restore correctly.  The old key cannot be recovered.\n\n"
+            "rotated backups remain usable.  The old key cannot be recovered.\n\n"
             "Examples:\n"
             "  backupsys_cli rotate-key --backup-dir C:\\\\backups\\\\MyDocs_bk_abc123\n"
             "  backupsys_cli rotate-key --backup-dir /backups/MyDocs_bk_abc123 --yes"
@@ -1060,20 +859,6 @@ def main():
     _vgrp.add_argument("--all", action="store_true",
                        help="Validate latest backup for every active watch")
 
-    # restore
-    p_rst = sub.add_parser("restore", help="Restore a backup to a folder")
-    p_rst.add_argument("--watch", required=True, metavar="NAME_OR_ID",
-                       help="Watch name or ID to restore from")
-    p_rst.add_argument("--target", required=True, metavar="PATH",
-                       help="Destination folder to restore files into")
-    p_rst.add_argument("--backup-id", dest="backup_id", default=None,
-                       metavar="ID",
-                       help="Specific backup ID to restore (default: most recent)")
-    p_rst.add_argument("--full-chain", dest="full_chain", action="store_true",
-                       help="Replay full incremental chain up to the chosen backup")
-    p_rst.add_argument("--no-overwrite", dest="no_overwrite", action="store_true",
-                       help="Skip files that already exist in --target")
-
     # search — Feature 3: cross-watch backup catalog search
     p_srch = sub.add_parser(
         "search",
@@ -1097,22 +882,16 @@ def main():
     p_srch.add_argument("--verbose", "-v", action="store_true",
                         help="Also print the backup directory path for each hit")
 
-    # config-backups — Feature 2: list/restore auto config backups
+    # config-backups — Feature 2: list recent auto config backups
     p_cbak = sub.add_parser(
         "config-backups",
-        help="List or restore config.json auto-backups",
+        help="List config.json auto-backups",
         description=(
             "BackupSys writes a rotating set of config backups (config.backup.1.json … .5.json)\n"
-            "every time settings are saved.  Use this command to inspect or recover them.\n\n"
-            "Examples:\n"
-            "  backupsys_cli config-backups           # list available backups\n"
-            "  backupsys_cli config-backups --restore 1  # restore most recent backup"
+            "every time settings are saved.  Use this command to inspect recent backups."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p_cbak.add_argument("--restore", dest="restore_n", type=int, default=None,
-                        metavar="N",
-                        help="Restore backup #N over config.json (1 = most recent)")
 
     args = parser.parse_args()
 
@@ -1130,7 +909,6 @@ def main():
         "backup":         cmd_backup,
         "dry-run":        cmd_dryrun,
         "validate":       cmd_validate,
-        "restore":        cmd_restore,
         "search":         cmd_search,         # Feature 3
         "config-backups": cmd_config_backups, # Feature 2
         "rotate-key":     cmd_rotate_key,

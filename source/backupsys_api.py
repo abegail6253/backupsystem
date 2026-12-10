@@ -15,7 +15,6 @@ Features
 - Admin stats endpoint  — returns summary counts (authenticated)
 - File store  — POST /backup/upload receives multipart uploads from the desktop
                 GET  /manifest           returns the file list for a backup dir
-                GET  /files/<path>       streams a stored file back for restore
 
 Quick start (local)
 -------------------
@@ -1080,9 +1079,6 @@ def serve_file(filepath: str):
     Stream a single stored file back to the client.
 
     URL pattern:  GET /files/<backup_dir>/<relative/path/to/file>
-
-    This is the endpoint called per-file by download_from_https() in
-    transport_utils.py when reconstructing a backup locally for restore.
     """
     # filepath arrives as "backup_dir/rel/path/to/file"
     dest_path = _safe_path(FILES_DIR, filepath)
@@ -1093,51 +1089,6 @@ def serve_file(filepath: str):
     logger.info(f"[files] Serving {filepath} ({dest_path.stat().st_size} bytes)")
     _log_request(200)
     return send_file(str(dest_path), mimetype="application/octet-stream")
-
-
-# ─── Restore endpoint (stub — desktop-only in v1) ─────────────────────────────
-# Full restore is currently desktop-only: the desktop app calls GET /manifest
-# to enumerate files, then GET /files/<path> to download each one, and finally
-# reconstructs the backup locally via transport_utils.download_from_https().
-#
-# A future POST /restore endpoint would allow headless / remote-triggered
-# restores without launching the desktop app.  The intended contract:
-#
-#   POST /restore
-#   {
-#     "backup_dir": "<backup_dir>",          # required — which backup to restore
-#     "destination": "/path/on/server",      # optional — where to write files
-#     "machine_id": "<machine_id>"           # optional — target machine filter
-#   }
-#
-# The server would queue a restore command (similar to /commands/backup) and
-# the desktop agent would pick it up on the next /commands/pending poll.
-# Alternatively, a fully headless path would stream all files from FILES_DIR
-# to the destination directly — but that requires the server to have write
-# access to the restore target, which is only safe in controlled environments.
-#
-# To implement: add a "restore" command type to the commands table, handle it
-# in the desktop app's _poll_commands() loop, and wire this endpoint to insert
-# the command row.
-
-@app.route("/restore", methods=["POST"])
-@require_auth
-def restore():
-    """Placeholder — server-side restore is not implemented in v1.
-
-    Restore is desktop-only: enumerate files via GET /manifest, download each
-    via GET /files/<path>, and reconstruct locally with the desktop app or CLI.
-    See the source comment above this route for the planned v2 contract.
-    """
-    _log_request(501)
-    return jsonify({
-        "error": "not_implemented",
-        "detail": (
-            "Server-side restore is not available in this version. "
-            "Use the desktop app or CLI: enumerate files with GET /manifest, "
-            "then download each with GET /files/<path>."
-        ),
-    }), 501
 
 
 # ─── Management endpoints ─────────────────────────────────────────────────────

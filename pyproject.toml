@@ -1,11 +1,11 @@
 [build-system]
 requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.backends.legacy:build"
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "backupsys"
-version = "1.1.8"
-description = "Windows desktop backup system with PyQt6 tray app, incremental backups, AES-256-GCM encryption, compression, and multi-destination support (local, SFTP, FTP/FTPS, SMB/CIFS, HTTPS API, WebDAV/Nextcloud/ownCloud, Google Drive, rclone)"
+version = "1.1.11"
+description = "Windows desktop backup system with PyQt6 tray app, incremental backups, AES-256-GCM encryption, compression, and multi-destination support (local, SFTP, FTP/FTPS, SMB/CIFS, HTTPS API, Google Drive, rclone)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -30,7 +30,6 @@ desktop = [
     "psutil>=5.9.0",
     "python-dotenv>=1.0.0",
     "keyring>=24.0.0",
-    "webdavclient3>=3.14.6",
     # Windows-only: enables VSS (open-file backup) and file-owner tracking.
     # pip ignores this on Linux/macOS automatically via the platform marker.
     "pywin32>=306; sys_platform == 'win32'",
@@ -44,6 +43,7 @@ api = [
 dev = [
     "pytest>=8.0",
     "pytest-cov>=5.0",
+    "ruff>=0.6",
 ]
 
 [project.scripts]
@@ -54,9 +54,38 @@ Homepage = "https://github.com/abegail6253/backupsystem"
 Changelog = "https://github.com/abegail6253/backupsystem/blob/main/CHANGELOG.md"
 "Bug Tracker" = "https://github.com/abegail6253/backupsystem/issues"
 
+[tool.setuptools]
+# Top-level modules are not packages, so packages.find alone ships only
+# handlers/ and `backupsys = "backupsys_cli:main"` fails after install.
+py-modules = [
+    "backup_engine", "backupsys_api", "backupsys_cli", "config_manager",
+    "credential_store", "desktop_app", "i18n", "integrity_scheduler",
+    "notification_utils", "setup_wizard", "transport_utils", "watcher",
+]
+
 [tool.setuptools.packages.find]
 where = ["."]
 exclude = ["tests*", "scripts*"]
+
+# templates/ has an __init__.py so it is a real package; without it the HTML
+# files were left out of the wheel and the API dashboard failed with
+# TemplateNotFound after `pip install`.
+[tool.setuptools.package-data]
+translations = ["*.json"]
+templates = ["*.html"]
+
+# Lint gate (run in CI).  Deliberately limited to rules that find real bugs, so
+# the 60k-line codebase stays green without a style-cleanup commit:
+#   E9   syntax / IO errors        F63  invalid comparisons (is "x", etc.)
+#   F7   misplaced break/return    F82  undefined names
+#   F811 redefined-unused name     F601/F402 dict-key / loop-var shadowing
+# Add rules (e.g. F401 unused imports, F841 unused variables) once the
+# existing findings have been cleaned up.
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82", "F811", "F601", "F402"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

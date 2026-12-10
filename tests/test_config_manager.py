@@ -168,3 +168,13 @@ class TestDefaults:
 
     def test_watches_is_list(self):
         assert isinstance(cm.load().get("watches"), list)
+
+
+def test_load_returns_independent_copies():
+    """Mutating a loaded config must not leak into later load() calls."""
+    first = cm.load()
+    first["webhook_url"] = "https://mutated.example"
+    first["watches"].append({"id": "x"})
+    second = cm.load()
+    assert second["webhook_url"] != "https://mutated.example"
+    assert second["watches"] == []

@@ -9,13 +9,10 @@ desktop app and exposes a minimal admin webhook endpoint.
 Features
 --------
 - HMAC-SHA256 request authentication  (shared secret, never sent in the clear)
-- OTP (one-time ping) flow  — 1 OTP per 60 s rate limit, 5-attempt lockout
-- SQLite persistence  — backup events and OTP state survive restarts
+- SQLite persistence  — backup events survive restarts
 - Rotating event log  — keeps the 1 000 most-recent backup events
 - Admin stats endpoint  — returns summary counts (authenticated)
 - File store  — POST /backup/upload receives multipart uploads from the desktop
-                GET  /manifest           returns the file list for a backup dir
-                GET  /files/<path>       streams a stored file back for restore
 
 Quick start (local)
 -------------------
@@ -36,6 +33,11 @@ Quick start (Railway / Render / Fly.io)
 
 Environment variables
 ---------------------
+BACKUPSYS_ALLOW_LEGACY_SIGS
+                    1 (default) = also accept the old v1 signature scheme so
+                    installed clients keep working; set 0 once every client
+                    sends v2.  Until then replay protection can be bypassed
+                    by replaying a captured request as v1.
 BACKUPSYS_API_KEY   Shared secret used in HMAC-SHA256 request signing.
                     REQUIRED — the server refuses all requests without it.
                     Minimum 32 characters recommended.
@@ -43,17 +45,24 @@ PORT                TCP port to listen on (default 5000; Railway sets this).
 BACKUPSYS_DB_PATH   Path for the SQLite database (default ./backupsys.db).
 BACKUPSYS_FILES_DIR Directory where uploaded backup files are stored
                     (default ./backupsys_files).  The desktop app's
-                    "POST /backup/upload" multipart uploads land here;
-                    GET /manifest and GET /files/<path> serve them back.
+                    "POST /backup/upload" multipart uploads land here.
 
 Security notes
 --------------
 - The API key is never transmitted.  Every request must include an
-  X-BackupSys-Signature header:  HMAC-SHA256(key, body_bytes).hex()
-- OTP rate limiting (1 per 60 s) and attempt lockout (5 bad guesses)
-  are enforced per IP address.
-- OTPs are NOT returned in the /otp/request response body.  Deliver them
-  via a secondary channel (email, SMS, push notification).
+  X-BackupSys-Signature header.  Two schemes exist:
+
+    v2 (current; send  X-BackupSys-Signature-Version: 2):
+        HMAC-SHA256(key, timestamp "\\n" METHOD "\\n" target "\\n" body).hex()
+        where timestamp is the exact X-BackupSys-Timestamp header text and
+        target is the URL path (+ "?" + raw query string when there is one).
+        The timestamp, method and path are authenticated, and a signature may
+        be used only once inside the +/-60 s window (replay protection).
+    v1 (legacy; no version header):
+        HMAC-SHA256(key, body_bytes).hex()
+        Does NOT cover the timestamp, so a captured request can be replayed by
+        changing the header.  Accepted only while BACKUPSYS_ALLOW_LEGACY_SIGS
+        is not 0/false/no; every accepted v1 request logs a warning.
 - All timestamps are stored and returned as UTC ISO-8601 strings.
 """
 
@@ -61,12 +70,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html as _html
 import json
 import logging
+import math
 import os
+import threading
 import sqlite3
 import secrets
-import string
 import sys
 import time
 from datetime import datetime, timezone
@@ -87,7 +98,7 @@ except ImportError:
 
 # ── Optional Flask import with a friendly error ───────────────────────────────
 try:
-    from flask import Flask, request, jsonify, g, send_file, session, redirect, url_for, make_response, render_template, current_app
+    from flask import Flask, request, jsonify, g, session, redirect, url_for, make_response, render_template, current_app
     from werkzeug.exceptions import RequestEntityTooLarge
 except ImportError:
     raise SystemExit(
@@ -115,17 +126,16 @@ LOG_LEVEL:  str  = os.environ.get("LOG_LEVEL", "INFO").upper()
 # Set BACKUPSYS_TRUSTED_PROXY=true on Railway/Render/Fly.io/nginx deployments.
 TRUSTED_PROXY: bool = os.environ.get("BACKUPSYS_TRUSTED_PROXY", "").strip().lower() in {"1", "true", "yes"}
 
+# Signature scheme rollout.  v2 signatures cover timestamp + method + path +
+# body and are single-use; v1 (body only) is replayable.  Leave this on (the
+# default) while old clients are still installed, then set it to 0.
+LEGACY_SIGS_ALLOWED: bool = os.environ.get(
+    "BACKUPSYS_ALLOW_LEGACY_SIGS", "1").strip().lower() not in {"0", "false", "no", "off"}
+
 # GDrive / cloud credentials (optional — only needed if the server will trigger
 # server-side GDrive uploads or validate cloud config at the API layer).
 GDRIVE_CLIENT_ID:     str = os.environ.get("GDRIVE_CLIENT_ID", "").strip()
 GDRIVE_CLIENT_SECRET: str = os.environ.get("GDRIVE_CLIENT_SECRET", "").strip()
-
-# OTP policy
-OTP_RATE_LIMIT_SEC: int = 60    # minimum seconds between OTP requests per IP
-OTP_LENGTH:         int = 8     # characters
-OTP_TTL_SEC:        int = 300   # OTP expires after 5 minutes
-OTP_MAX_ATTEMPTS:   int = 5     # failed guesses before lockout
-OTP_LOCKOUT_SEC:    int = 900   # lockout duration (15 min) after too many failures
 
 # Event ingestion rate-limit policy
 EVENT_RATE_LIMIT:      int = 60    # max requests per IP per window
@@ -183,6 +193,10 @@ def _handle_too_large(e):
 # BACKUPSYS_SESSION_SECRET must be a long random string set in the environment.
 # If it is missing a per-process random key is generated — sessions will be
 # invalidated on every restart.  Set the env var for persistent logins.
+# Defence-in-depth for the dashboard session cookie (HttpOnly is Flask's default).
+app.config.setdefault("SESSION_COOKIE_SAMESITE", "Lax")
+if os.environ.get("BACKUPSYS_SESSION_SECURE", "").strip().lower() in ("1", "true", "yes"):
+    app.config["SESSION_COOKIE_SECURE"] = True
 if SESSION_SECRET:
     app.secret_key = SESSION_SECRET
 else:
@@ -251,7 +265,7 @@ else:
                 response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = (
-            "Content-Type, X-BackupSys-Signature, X-BackupSys-Timestamp, Authorization"
+            "Content-Type, X-BackupSys-Signature, X-BackupSys-Signature-Version, X-BackupSys-Timestamp, Authorization"
         )
         return response
 
@@ -273,7 +287,7 @@ else:
             headers={
                 "Access-Control-Allow-Origin": allowed,
                 "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-                "Access-Control-Allow-Headers": "Content-Type, X-BackupSys-Signature, X-BackupSys-Timestamp, Authorization",
+                "Access-Control-Allow-Headers": "Content-Type, X-BackupSys-Signature, X-BackupSys-Signature-Version, X-BackupSys-Timestamp, Authorization",
                 "Access-Control-Max-Age": "86400",
             },
         )
@@ -316,13 +330,9 @@ def _init_db():
             machine_id   TEXT
         );
 
-        CREATE TABLE IF NOT EXISTS otp_state (
-            ip              TEXT    PRIMARY KEY,
-            otp_hash        TEXT,
-            issued_at       REAL,
-            attempts        INTEGER DEFAULT 0,
-            locked_until    REAL    DEFAULT 0
-        );
+        -- The one-time-password feature was removed (it never delivered a code,
+        -- so /otp/verify could not succeed).  Drop its leftover table.
+        DROP TABLE IF EXISTS otp_state;
 
         CREATE TABLE IF NOT EXISTS api_log (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -332,6 +342,16 @@ def _init_db():
             path        TEXT,
             status_code INTEGER
         );
+
+        -- Replay protection: v2 signatures already accepted, kept until the
+        -- timestamp window that could still replay them has closed.  Lives in
+        -- SQLite (not a dict) because gunicorn runs several workers.
+        CREATE TABLE IF NOT EXISTS seen_signatures (
+            sig         TEXT PRIMARY KEY,
+            expires_at  REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_seen_signatures_expires
+            ON seen_signatures (expires_at);
 
         -- Management: command queue (API → desktop)
         CREATE TABLE IF NOT EXISTS commands (
@@ -380,8 +400,99 @@ def _init_db():
 # ─── HMAC authentication ──────────────────────────────────────────────────────
 
 def _compute_sig(body: bytes) -> str:
-    """HMAC-SHA256(API_KEY, body).hex()"""
+    """v1 (legacy): HMAC-SHA256(API_KEY, body).hex()"""
     return hmac.new(API_KEY.encode(), body, hashlib.sha256).hexdigest()
+
+
+SIG_VERSION_HEADER = "X-BackupSys-Signature-Version"
+
+
+def _compute_sig_v2(timestamp: str, method: str, target: str, body: bytes,
+                    key: str | None = None) -> str:
+    """v2: HMAC-SHA256(key, timestamp \\n METHOD \\n target \\n body).hex()
+
+    *timestamp* is the exact text sent in X-BackupSys-Timestamp and *target* the
+    URL path plus ``?query`` when there is a query string.  This is also the
+    reference implementation for clients - see sign_request_v2().
+    """
+    msg = (str(timestamp).encode() + b"\n" + method.upper().encode() + b"\n"
+           + target.encode("utf-8", "surrogatepass") + b"\n" + (body or b""))
+    return hmac.new((API_KEY if key is None else key).encode(), msg,
+                    hashlib.sha256).hexdigest()
+
+
+def sign_request_v2(key: str, method: str, target: str, body: bytes = b"",
+                    timestamp: float | str | None = None) -> dict:
+    """Headers a client must send for a v2-signed request.
+
+    Re-sign for EVERY attempt, including retries: the server accepts each
+    signature once, so resending the same headers is treated as a replay.
+    """
+    ts = str(time.time()) if timestamp is None else str(timestamp)
+    return {
+        "X-BackupSys-Timestamp": ts,
+        SIG_VERSION_HEADER: "2",
+        "X-BackupSys-Signature": _compute_sig_v2(ts, method, target, body, key=key),
+    }
+
+
+def _request_target() -> str:
+    """Path (+ ``?`` + raw query string) as it is covered by a v2 signature."""
+    qs = request.query_string
+    if qs:
+        return request.path + "?" + qs.decode("utf-8", "surrogateescape")
+    return request.path
+
+
+def _safe_eq(a, b) -> bool:
+    """Constant-time string comparison that tolerates non-ASCII input.
+
+    hmac.compare_digest() raises TypeError for non-ASCII *str* arguments, which
+    turned a Japanese dashboard password (or any junk header) into an HTTP 500
+    and made such passwords impossible to use.  Compare UTF-8 bytes instead.
+
+    Returns False when either side is empty/None (fail closed).
+    """
+    if isinstance(a, str):
+        a = a.encode("utf-8", "surrogatepass")
+    if isinstance(b, str):
+        b = b.encode("utf-8", "surrogatepass")
+    # Two empty values are NOT a match: an unset secret (empty env var, missing
+    # header) must never "equal" an empty credential, whatever the caller checked.
+    if not a or not b:
+        return False
+    return hmac.compare_digest(a, b)
+
+
+def _clamp_limit(raw, default: int, maximum: int) -> int:
+    """Parse a ``limit`` query parameter into 1..*maximum*.
+
+    A negative value used to reach SQLite as ``LIMIT -1`` (= no limit at all),
+    bypassing the cap, and a non-numeric dashboard value raised ValueError (HTTP 500).
+    """
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(n, maximum))
+
+
+def _json_object() -> dict:
+    """The request's JSON body if it is an object, else {} (lists, strings and
+    numbers are valid JSON but have no .get(); that raised AttributeError -> 500)."""
+    body = request.get_json(silent=True)
+    return body if isinstance(body, dict) else {}
+
+
+def _text_field(payload: dict, key: str, default: str = "") -> str:
+    """payload[key] as stripped text; non-strings count as missing."""
+    v = payload.get(key)
+    return v.strip() if isinstance(v, str) else default
+
+
+def _esc(v) -> str:
+    """HTML-escape any value for the dashboard (which renders with |safe)."""
+    return _html.escape("" if v is None else str(v), quote=True)
 
 
 def _verify_sig(body: bytes, header_sig: str) -> bool:
@@ -389,7 +500,7 @@ def _verify_sig(body: bytes, header_sig: str) -> bool:
     if not header_sig:
         return False
     expected = _compute_sig(body)
-    return hmac.compare_digest(expected, header_sig.strip().lower())
+    return _safe_eq(expected, header_sig.strip().lower())
 
 
 TIMESTAMP_TOLERANCE_SEC: int = 60  # ±60 s replay-protection window
@@ -409,15 +520,42 @@ def _check_timestamp() -> tuple[bool, str]:
         req_ts = float(raw)
     except ValueError:
         return False, "Invalid X-BackupSys-Timestamp — must be a Unix epoch number."
+    # float() accepts "nan" and "inf".  abs(now - nan) > 60 is False, so a NaN
+    # timestamp used to sail through the freshness check.
+    if not math.isfinite(req_ts):
+        return False, "Invalid X-BackupSys-Timestamp — must be a finite Unix epoch number."
     delta = abs(time.time() - req_ts)
     if delta > TIMESTAMP_TOLERANCE_SEC:
         return False, f"Request timestamp out of ±{TIMESTAMP_TOLERANCE_SEC}s window (skew={delta:.1f}s)."
     return True, ""
 
 
+def _claim_signature(sig: str, expires_at: float) -> bool | None:
+    """Record a v2 signature as used.  True = first use, False = replay.
+
+    None means the store could not be written; the caller must fail closed.
+    The PRIMARY KEY makes the check-and-insert atomic across gunicorn workers.
+    """
+    try:
+        db = _get_db()
+        db.execute("DELETE FROM seen_signatures WHERE expires_at < ?", (time.time(),))
+        try:
+            db.execute("INSERT INTO seen_signatures (sig, expires_at) VALUES (?, ?)",
+                       (sig, expires_at))
+        except sqlite3.IntegrityError:
+            db.commit()
+            return False
+        db.commit()
+        return True
+    except sqlite3.Error:
+        logger.exception("replay-protection store unavailable")
+        return None
+
+
 def require_auth(f):
     """Decorator — reject requests whose HMAC signature is missing or wrong,
-    or whose timestamp falls outside the ±60 s replay-protection window."""
+    whose timestamp falls outside the ±60 s window, or (v2) whose signature
+    was already used."""
     @wraps(f)
     def wrapper(*args, **kwargs):
         if not API_KEY:
@@ -430,9 +568,40 @@ def require_auth(f):
             return jsonify({"error": f"Unauthorized — {ts_err}"}), 401
         # ── HMAC signature ───────────────────────────────────────────────────
         sig = request.headers.get("X-BackupSys-Signature", "")
-        if not _verify_sig(request.get_data(), sig):
+        version = request.headers.get(SIG_VERSION_HEADER, "").strip() or "1"
+        if version == "2":
+            ts_raw = request.headers.get("X-BackupSys-Timestamp", "")
+            expected = _compute_sig_v2(ts_raw, request.method, _request_target(),
+                                       request.get_data())
+            if not sig or not _safe_eq(expected, sig.strip().lower()):
+                _log_request(401)
+                return jsonify({"error": "Unauthorized — invalid or missing signature."}), 401
+            # Authentic request: refuse a second use of the same signature
+            # while its timestamp is still inside the accepted window.
+            claimed = _claim_signature(
+                sig.strip().lower(), float(ts_raw) + TIMESTAMP_TOLERANCE_SEC + 5)
+            if claimed is None:
+                return jsonify({"error": "Temporarily unable to verify request freshness."}), 503
+            if not claimed:
+                logger.warning("[auth] replayed v2 signature rejected: %s %s ip=%s",
+                               request.method, request.path, _client_ip())
+                _log_request(401)
+                return jsonify({"error": "Unauthorized — signature already used (replay)."}), 401
+        elif version == "1":
+            if not LEGACY_SIGS_ALLOWED:
+                _log_request(401)
+                return jsonify({"error": "Unauthorized — legacy (v1) signatures are disabled; "
+                                         f"send {SIG_VERSION_HEADER}: 2."}), 401
+            if not _verify_sig(request.get_data(), sig):
+                _log_request(401)
+                return jsonify({"error": "Unauthorized — invalid or missing signature."}), 401
+            # No duplicate check for v1: its signature ignores the timestamp, so
+            # identical bodies (an empty /ping) legitimately repeat.
+            logger.warning("[auth] legacy v1 signature accepted: %s %s ip=%s - upgrade the client "
+                           "to signature v2", request.method, request.path, _client_ip())
+        else:
             _log_request(401)
-            return jsonify({"error": "Unauthorized — invalid or missing signature."}), 401
+            return jsonify({"error": f"Unauthorized — unsupported {SIG_VERSION_HEADER}."}), 401
         return f(*args, **kwargs)
     return wrapper
 
@@ -461,6 +630,32 @@ def _log_request(status_code: int):
         logger.warning("[_log_request] Failed to write request log row: %s", _log_err)
 
 
+_LOGIN_FAIL_LIMIT = int(os.environ.get("BACKUPSYS_LOGIN_FAIL_LIMIT", "10") or 10)
+_LOGIN_FAIL_WINDOW = 300   # seconds
+_login_failures: dict = {}
+_login_fail_lock = threading.Lock()
+
+
+def _login_throttled(ip: str) -> bool:
+    now = time.time()
+    with _login_fail_lock:
+        stamps = [t for t in _login_failures.get(ip, []) if t > now - _LOGIN_FAIL_WINDOW]
+        if stamps:
+            _login_failures[ip] = stamps
+        else:
+            _login_failures.pop(ip, None)
+        return len(stamps) >= _LOGIN_FAIL_LIMIT
+
+
+def _login_record_failure(ip: str) -> None:
+    now = time.time()
+    with _login_fail_lock:
+        if len(_login_failures) > 5000:      # bound memory
+            for k in [k for k, v in _login_failures.items() if not v or v[-1] <= now - _LOGIN_FAIL_WINDOW]:
+                _login_failures.pop(k, None)
+        _login_failures.setdefault(ip, []).append(now)
+
+
 def _client_ip() -> str:
     """Return the real client IP.
 
@@ -472,42 +667,24 @@ def _client_ip() -> str:
     """
     if TRUSTED_PROXY:
         forwarded = request.headers.get("X-Forwarded-For", "")
-        if forwarded:
-            return forwarded.split(",")[0].strip()
+        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+        if parts:
+            # A proxy APPENDS the address it saw, so the LEFTMOST entry is
+            # whatever the client chose to send and is trivially spoofable
+            # (bypassing the per-IP rate limits and the login throttle).  Count from
+            # the right: with N trusted proxy hops the real client is the Nth
+            # entry from the end.  Default 1 hop; override with
+            # BACKUPSYS_PROXY_HOPS when e.g. a CDN sits in front of the platform.
+            try:
+                hops = max(1, int(os.environ.get("BACKUPSYS_PROXY_HOPS", "1")))
+            except ValueError:
+                hops = 1
+            return parts[-min(hops, len(parts))]
     return request.remote_addr or ""
 
 
 def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-# ─── OTP helpers ──────────────────────────────────────────────────────────────
-
-def _generate_otp() -> str:
-    alphabet = string.ascii_uppercase + string.digits
-    return "".join(secrets.choice(alphabet) for _ in range(OTP_LENGTH))
-
-
-def _hash_otp(otp: str) -> str:
-    return hashlib.sha256(otp.encode()).hexdigest()
-
-
-def _otp_state(db: sqlite3.Connection, ip: str) -> sqlite3.Row | None:
-    return db.execute("SELECT * FROM otp_state WHERE ip = ?", (ip,)).fetchone()
-
-
-def _upsert_otp_state(db: sqlite3.Connection, ip: str, **fields):
-    existing = _otp_state(db, ip)
-    if existing:
-        sets = ", ".join(f"{k} = ?" for k in fields)
-        db.execute(f"UPDATE otp_state SET {sets} WHERE ip = ?", (*fields.values(), ip))
-    else:
-        fields.setdefault("attempts", 0)
-        fields.setdefault("locked_until", 0.0)
-        cols = ", ".join(["ip"] + list(fields.keys()))
-        vals = ", ".join(["?"] * (1 + len(fields)))
-        db.execute(f"INSERT INTO otp_state ({cols}) VALUES ({vals})", (ip, *fields.values()))
-    db.commit()
 
 
 # ─── Event endpoint rate-limiter ─────────────────────────────────────────────
@@ -551,8 +728,28 @@ _event_rl_store:         dict[str, list[float]] = {}   # ip       -> [ts, ...]
 _event_rl_machine_store: dict[str, list[float]] = {}   # machine  -> [ts, ...]
 
 
+# A key is only pruned when it is seen again, so an IP / machine_id that sends
+# one request and never returns used to stay in the store for the life of the
+# process.  Once a store grows past this many keys, drop the keys whose newest
+# hit has left the window (at most once per window per store, so a flood of
+# live keys cannot make every request pay for a full scan).
+_RL_SWEEP_THRESHOLD = 5000
+_rl_last_sweep: dict = {}      # id(store) -> time of its last sweep
+
+
+def _sweep_rate_limit_store(store: dict, window_sec: int, now: float) -> None:
+    last = _rl_last_sweep.get(id(store), 0.0)
+    if len(store) <= _RL_SWEEP_THRESHOLD or now - last < min(window_sec, 30):
+        return
+    _rl_last_sweep[id(store)] = now
+    cutoff = now - window_sec
+    for k in [k for k, v in store.items() if not v or v[-1] <= cutoff]:
+        del store[k]
+
+
 def _sliding_window_allow(store: dict, key: str, limit: int, window_sec: int, now: float) -> bool:
     """Shared sliding-window helper.  Must be called while *_event_rl_lock* is held."""
+    _sweep_rate_limit_store(store, window_sec, now)
     cutoff = now - window_sec
     timestamps = [t for t in store.get(key, []) if t > cutoff]
     if not timestamps:
@@ -639,13 +836,38 @@ def backup_event():
         _log_request(413)
         return jsonify({"error": "Payload too large."}), 413
 
-    payload = request.get_json(silent=True) or {}
-    if not payload:
-        _log_request(400)
-        return jsonify({"error": "Request body must be JSON."}), 400
+    # A chunked request has no Content-Length, so the header check above never
+    # fires; enforce the same limit on the bytes actually received.
+    if len(request.get_data()) > EVENT_MAX_BODY_BYTES:
+        _log_request(413)
+        return jsonify({"error": "Payload too large."}), 413
 
-    status     = payload.get("status", "unknown")
-    machine_id = (payload.get("machine_id") or "").strip() or None
+    payload = request.get_json(silent=True) or {}
+    # A JSON list / string / number is valid JSON but not an event: .get() on it
+    # raised AttributeError (HTTP 500).
+    if not payload or not isinstance(payload, dict):
+        _log_request(400)
+        return jsonify({"error": "Request body must be a JSON object."}), 400
+
+    def _txt(v):
+        """Column-safe text: sqlite cannot bind a dict/list, so stringify."""
+        return None if v is None else (v if isinstance(v, str) else str(v))
+
+    def _num(v):
+        """Column-safe number (bool, non-numeric, non-finite and out-of-range
+        values become NULL).  json accepts NaN / Infinity, which would be stored
+        and then emitted as invalid JSON by the list endpoints, and an int above
+        2**63-1 made sqlite raise OverflowError (HTTP 500)."""
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        if isinstance(v, float) and not math.isfinite(v):
+            return None
+        if isinstance(v, int) and not -(2 ** 63) <= v < 2 ** 63:
+            return None
+        return v
+
+    status     = _txt(payload.get("status", "unknown")) or "unknown"
+    machine_id = (_txt(payload.get("machine_id")) or "").strip() or None
 
     # ── Rate limit (per-IP and, when present, per-machine) ─────────────────
     # Checked after JSON parse so machine_id is available for the finer-
@@ -667,12 +889,12 @@ def backup_event():
            VALUES (?,?,?,?,?,?,?,?,?)""",
         (
             _utcnow(),
-            payload.get("watch_name"),
-            payload.get("watch_id"),
+            _txt(payload.get("watch_name")),
+            _txt(payload.get("watch_id")),
             status,
-            payload.get("files_copied"),
-            payload.get("bytes_copied"),
-            payload.get("error") or None,
+            _num(payload.get("files_copied")),
+            _num(payload.get("bytes_copied")),
+            _txt(payload.get("error")) or None,
             json.dumps(payload),
             machine_id,
         ),
@@ -704,10 +926,7 @@ def list_events():
         status      str  filter by status (success / failure / cancelled)
         machine_id  str  filter by machine hostname (exact match)
     """
-    try:
-        limit = min(int(request.args.get("limit", 50)), 500)
-    except ValueError:
-        limit = 50
+    limit = _clamp_limit(request.args.get("limit", 50), 50, 500)
 
     status_filter  = request.args.get("status",     "").strip()
     machine_filter = request.args.get("machine_id", "").strip()
@@ -775,147 +994,6 @@ def admin_stats():
     return jsonify(stats), 200
 
 
-# ── OTP — request ─────────────────────────────────────────────────────────────
-
-@app.route("/otp/request", methods=["POST"])
-@require_auth
-def otp_request():
-    """
-    Issue a fresh OTP for the requesting IP.
-
-    Rate limited: one OTP per OTP_RATE_LIMIT_SEC seconds per IP.
-    The OTP is NOT returned in the response body.  Deliver it via a
-    secondary channel (email, SMS, push notification) from your own
-    notification layer.  The response only confirms that an OTP was
-    issued and how long it is valid for.
-    """
-    ip  = _client_ip()
-    now = time.time()
-    db  = _get_db()
-    row = _otp_state(db, ip)
-
-    # ── Lockout check ─────────────────────────────────────────────────────
-    if row and row["locked_until"] and now < row["locked_until"]:
-        remaining = int(row["locked_until"] - now)
-        _log_request(429)
-        return jsonify({
-            "error":    f"Too many failed attempts — locked out for {remaining}s.",
-            "locked":   True,
-            "retry_in": remaining,
-        }), 429
-
-    # ── Rate limit ────────────────────────────────────────────────────────
-    if row and row["issued_at"] and (now - row["issued_at"]) < OTP_RATE_LIMIT_SEC:
-        retry_in = int(OTP_RATE_LIMIT_SEC - (now - row["issued_at"]))
-        _log_request(429)
-        return jsonify({
-            "error":    f"Rate limited — retry in {retry_in}s.",
-            "retry_in": retry_in,
-        }), 429
-
-    otp     = _generate_otp()
-    otp_h   = _hash_otp(otp)
-    _upsert_otp_state(db, ip, otp_hash=otp_h, issued_at=now, attempts=0, locked_until=0.0)
-
-    # OTP is intentionally NOT returned in the response body — deliver it via
-    # email, SMS, or a push notification from your own notification layer.
-    # Log it at DEBUG level only so it appears in local dev logs but not in
-    # production log-aggregators that typically ship INFO+ only.
-    logger.debug(f"[otp] issued for ip={ip}")
-    logger.info(f"[otp] issued for ip={ip}")
-    _log_request(200)
-    return jsonify({
-        "ok":         True,
-        "expires_in": OTP_TTL_SEC,
-    }), 200
-
-
-# ── OTP — verify ──────────────────────────────────────────────────────────────
-
-@app.route("/otp/verify", methods=["POST"])
-@require_auth
-def otp_verify():
-    """
-    Verify an OTP submitted by the user.
-
-    Expected JSON body:
-        { "otp": "ABCD1234" }
-
-    Returns:
-        200  { "ok": true }                 — OTP accepted
-        400  { "error": "...", "ok": false } — wrong or expired OTP
-        429  { "error": "...", "locked": true } — too many failures
-    """
-    ip  = _client_ip()
-    now = time.time()
-    db  = _get_db()
-
-    body = request.get_json(silent=True) or {}
-    candidate = (body.get("otp") or "").strip().upper()
-    if not candidate:
-        _log_request(400)
-        return jsonify({"ok": False, "error": "Missing 'otp' field."}), 400
-
-    row = _otp_state(db, ip)
-
-    # ── Lockout ───────────────────────────────────────────────────────────
-    if row and row["locked_until"] and now < row["locked_until"]:
-        remaining = int(row["locked_until"] - now)
-        _log_request(429)
-        return jsonify({
-            "ok":       False,
-            "error":    f"Account locked — retry in {remaining}s.",
-            "locked":   True,
-            "retry_in": remaining,
-        }), 429
-
-    # ── No OTP on record ──────────────────────────────────────────────────
-    if not row or not row["otp_hash"]:
-        _log_request(400)
-        return jsonify({"ok": False, "error": "No OTP has been issued for this IP."}), 400
-
-    # ── Expiry ────────────────────────────────────────────────────────────
-    if now - row["issued_at"] > OTP_TTL_SEC:
-        _upsert_otp_state(db, ip, otp_hash=None, issued_at=None, attempts=0, locked_until=0.0)
-        _log_request(400)
-        return jsonify({"ok": False, "error": "OTP has expired — request a new one."}), 400
-
-    # ── Constant-time comparison ──────────────────────────────────────────
-    expected_hash = row["otp_hash"]
-    candidate_hash = _hash_otp(candidate)
-    match = hmac.compare_digest(expected_hash, candidate_hash)
-
-    if match:
-        # Success — clear state
-        _upsert_otp_state(db, ip, otp_hash=None, issued_at=None, attempts=0, locked_until=0.0)
-        logger.info(f"[otp] verified ok for ip={ip}")
-        _log_request(200)
-        return jsonify({"ok": True}), 200
-
-    # ── Wrong guess ───────────────────────────────────────────────────────
-    attempts = (row["attempts"] or 0) + 1
-    if attempts >= OTP_MAX_ATTEMPTS:
-        locked_until = now + OTP_LOCKOUT_SEC
-        _upsert_otp_state(db, ip, otp_hash=None, issued_at=None, attempts=0, locked_until=locked_until)
-        logger.warning(f"[otp] lockout triggered for ip={ip} after {attempts} failures")
-        _log_request(429)
-        return jsonify({
-            "ok":       False,
-            "error":    f"Too many failed attempts — locked out for {OTP_LOCKOUT_SEC // 60} min.",
-            "locked":   True,
-            "retry_in": OTP_LOCKOUT_SEC,
-        }), 429
-
-    _upsert_otp_state(db, ip, attempts=attempts)
-    remaining_tries = OTP_MAX_ATTEMPTS - attempts
-    _log_request(400)
-    return jsonify({
-        "ok":             False,
-        "error":          f"Incorrect OTP — {remaining_tries} attempt(s) remaining.",
-        "attempts_left":  remaining_tries,
-    }), 400
-
-
 # ── Ping / webhook test ───────────────────────────────────────────────────────
 
 @app.route("/ping", methods=["POST"])
@@ -926,7 +1004,7 @@ def ping():
     return jsonify({"ok": True, "pong": _utcnow()}), 200
 
 
-# ─── File store — upload / manifest / download ────────────────────────────────
+# ─── File store — upload ──────────────────────────────────────────────────────
 #
 # The desktop app's upload_to_https() sends every file in a backup folder as a
 # separate multipart POST.  Each request carries three form fields:
@@ -937,11 +1015,8 @@ def ping():
 #
 # Files are stored at:  FILES_DIR / <backup_dir> / <filename>
 #
-# download_from_https() in transport_utils.py expects:
-#   GET /manifest?backup_dir=<backup_dir>
-#       → { "backup_dir": "...", "files": [{"path": "rel/path", "size": N}, ...] }
-#   GET /files/<backup_dir>/<rel/path/to/file>
-#       → raw file bytes (octet-stream)
+# (Files are write-only through the API — there are no endpoints that serve
+# stored backups back out.)
 
 
 def _safe_path(base: Path, *parts: str) -> Path | None:
@@ -1017,6 +1092,10 @@ def backup_upload():
         return jsonify({"error": "Missing required fields: file, filename, backup_dir."}), 400
 
     dest_path = _safe_path(FILES_DIR, backup_dir, filename)
+    # "." / "a/.." resolve to an existing folder, never a file: answer 400
+    # instead of failing the save with a 500.
+    if dest_path is not None and dest_path.is_dir():
+        dest_path = None
     if dest_path is None:
         _log_request(400)
         return jsonify({"error": "Invalid path — possible traversal attempt."}), 400
@@ -1032,114 +1111,6 @@ def backup_upload():
     logger.info(f"[upload] Stored {backup_dir}/{filename} ({dest_path.stat().st_size} bytes)")
     _log_request(201)
     return jsonify({"ok": True, "stored": f"{backup_dir}/{filename}"}), 201
-
-
-@app.route("/manifest", methods=["GET"])
-@require_auth
-def manifest():
-    """
-    Return the file manifest for a backup folder.
-
-    Query params:
-        backup_dir  — the top-level backup folder name (required)
-
-    Response:
-        {
-            "backup_dir": "mywatch_20260504_120000",
-            "files": [
-                {"path": "data/foo.bin", "size": 102400},
-                ...
-            ]
-        }
-
-    This is the endpoint called by download_from_https() in transport_utils.py.
-    """
-    backup_dir = (request.args.get("backup_dir") or "").strip()
-    if not backup_dir:
-        _log_request(400)
-        return jsonify({"error": "Missing required query param: backup_dir."}), 400
-
-    backup_path = _safe_path(FILES_DIR, backup_dir)
-    if backup_path is None or not backup_path.is_dir():
-        _log_request(404)
-        return jsonify({"error": f"Backup folder not found: {backup_dir}"}), 404
-
-    files = []
-    for fp in sorted(backup_path.rglob("*")):
-        if fp.is_file():
-            rel = str(fp.relative_to(backup_path)).replace("\\", "/")
-            files.append({"path": rel, "size": fp.stat().st_size})
-
-    logger.info(f"[manifest] {backup_dir}: {len(files)} file(s)")
-    _log_request(200)
-    return jsonify({"backup_dir": backup_dir, "files": files}), 200
-
-
-@app.route("/files/<path:filepath>", methods=["GET"])
-@require_auth
-def serve_file(filepath: str):
-    """
-    Stream a single stored file back to the client.
-
-    URL pattern:  GET /files/<backup_dir>/<relative/path/to/file>
-
-    This is the endpoint called per-file by download_from_https() in
-    transport_utils.py when reconstructing a backup locally for restore.
-    """
-    # filepath arrives as "backup_dir/rel/path/to/file"
-    dest_path = _safe_path(FILES_DIR, filepath)
-    if dest_path is None or not dest_path.is_file():
-        _log_request(404)
-        return jsonify({"error": f"File not found: {filepath}"}), 404
-
-    logger.info(f"[files] Serving {filepath} ({dest_path.stat().st_size} bytes)")
-    _log_request(200)
-    return send_file(str(dest_path), mimetype="application/octet-stream")
-
-
-# ─── Restore endpoint (stub — desktop-only in v1) ─────────────────────────────
-# Full restore is currently desktop-only: the desktop app calls GET /manifest
-# to enumerate files, then GET /files/<path> to download each one, and finally
-# reconstructs the backup locally via transport_utils.download_from_https().
-#
-# A future POST /restore endpoint would allow headless / remote-triggered
-# restores without launching the desktop app.  The intended contract:
-#
-#   POST /restore
-#   {
-#     "backup_dir": "<backup_dir>",          # required — which backup to restore
-#     "destination": "/path/on/server",      # optional — where to write files
-#     "machine_id": "<machine_id>"           # optional — target machine filter
-#   }
-#
-# The server would queue a restore command (similar to /commands/backup) and
-# the desktop agent would pick it up on the next /commands/pending poll.
-# Alternatively, a fully headless path would stream all files from FILES_DIR
-# to the destination directly — but that requires the server to have write
-# access to the restore target, which is only safe in controlled environments.
-#
-# To implement: add a "restore" command type to the commands table, handle it
-# in the desktop app's _poll_commands() loop, and wire this endpoint to insert
-# the command row.
-
-@app.route("/restore", methods=["POST"])
-@require_auth
-def restore():
-    """Placeholder — server-side restore is not implemented in v1.
-
-    Restore is desktop-only: enumerate files via GET /manifest, download each
-    via GET /files/<path>, and reconstruct locally with the desktop app or CLI.
-    See the source comment above this route for the planned v2 contract.
-    """
-    _log_request(501)
-    return jsonify({
-        "error": "not_implemented",
-        "detail": (
-            "Server-side restore is not available in this version. "
-            "Use the desktop app or CLI: enumerate files with GET /manifest, "
-            "then download each with GET /files/<path>."
-        ),
-    }), 501
 
 
 # ─── Management endpoints ─────────────────────────────────────────────────────
@@ -1188,8 +1159,11 @@ def watches_register():
 
     Returns: { "ok": true, "registered": N }
     """
-    payload    = request.get_json(silent=True) or {}
-    machine_id = (payload.get("machine_id") or "").strip()
+    payload    = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        payload = {}
+    _mid       = payload.get("machine_id")
+    machine_id = (_mid if isinstance(_mid, str) else "").strip()
     watches    = payload.get("watches", [])
 
     if not machine_id:
@@ -1201,10 +1175,15 @@ def watches_register():
 
     db  = _get_db()
     now = _utcnow()
+    registered = 0
     for w in watches:
-        wid = (w.get("id") or "").strip()
+        if not isinstance(w, dict):
+            continue
+        _wid = w.get("id")
+        wid = (_wid if isinstance(_wid, str) else "").strip()
         if not wid:
             continue
+        registered += 1
         db.execute(
             """INSERT INTO watches (id, machine_id, name, source, dest_type, active,
                                     registered_at, updated_at)
@@ -1219,18 +1198,18 @@ def watches_register():
             (
                 wid,
                 machine_id,
-                (w.get("name") or "").strip(),
-                w.get("source", ""),
-                w.get("dest_type", "local"),
+                (w.get("name") if isinstance(w.get("name"), str) else "").strip(),
+                w.get("source", "") if isinstance(w.get("source", ""), str) else str(w.get("source")),
+                w.get("dest_type", "local") if isinstance(w.get("dest_type", "local"), str) else str(w.get("dest_type")),
                 1 if w.get("active", True) else 0,
                 now,
                 now,
             ),
         )
     db.commit()
-    logger.info("[watches] machine=%r registered %d watch(es)", machine_id, len(watches))
+    logger.info("[watches] machine=%r registered %d watch(es)", machine_id, registered)
     _log_request(200)
-    return jsonify({"ok": True, "registered": len(watches)}), 200
+    return jsonify({"ok": True, "registered": registered}), 200
 
 
 @app.route("/watches", methods=["GET"])
@@ -1288,9 +1267,9 @@ def queue_backup():
     upload path.  If the watch is not yet registered (no row in the watches
     table), dest_type is omitted and the desktop falls back to its own config.
     """
-    payload    = request.get_json(silent=True) or {}
-    machine_id = (payload.get("machine_id") or "").strip()
-    watch_id   = (payload.get("watch_id")   or "").strip()
+    payload    = _json_object()
+    machine_id = _text_field(payload, "machine_id")
+    watch_id   = _text_field(payload, "watch_id")
 
     if not machine_id or not watch_id:
         _log_request(400)
@@ -1361,8 +1340,8 @@ def queue_config():
 
     Returns: { "ok": true, "command_id": N }
     """
-    payload    = request.get_json(silent=True) or {}
-    machine_id = (payload.get("machine_id") or "").strip()
+    payload    = _json_object()
+    machine_id = _text_field(payload, "machine_id")
     updates    = payload.get("updates", {})
 
     if not machine_id:
@@ -1458,8 +1437,8 @@ def ack_command(command_id: int):
 
     Returns: { "ok": true }
     """
-    payload = request.get_json(silent=True) or {}
-    status  = payload.get("status", "done").strip()
+    payload = _json_object()
+    status  = _text_field(payload, "status", "done")
     if status not in ("done", "failed"):
         status = "done"
 
@@ -1513,10 +1492,7 @@ def list_commands():
         status      str  filter: pending / done / failed / cancelled
         limit       int  max rows (default 100, max 500)
     """
-    try:
-        limit = min(int(request.args.get("limit", 100)), 500)
-    except ValueError:
-        limit = 100
+    limit = _clamp_limit(request.args.get("limit", 100), 100, 500)
 
     machine_filter = request.args.get("machine_id", "").strip()
     status_filter  = request.args.get("status",     "").strip()
@@ -1696,12 +1672,12 @@ def _fmt_bytes(n) -> str:
     """Human-readable byte size for the dashboard."""
     try:
         n = int(n or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):   # OverflowError: inf
         return "—"
     if n == 0:
         return "—"
     for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024:
+        if n < 1024 and (unit == "B" or round(n, 1) < 1024):
             return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
         n /= 1024
     return f"{n:.1f} PB"
@@ -1733,16 +1709,25 @@ def dashboard_login_submit():
     submitted = (request.form.get("password") or "").strip()
     authed = False
 
+    # Brute-force throttle: only FAILED attempts count, per client IP.
+    _ip = _client_ip()
+    if _login_throttled(_ip):
+        _log_request(429)
+        return render_template(
+            "dashboard_login.html",
+            error="Too many failed attempts. Try again in a few minutes."), 429
+
     if DASHBOARD_PASSWORD:
-        authed = bool(submitted) and hmac.compare_digest(submitted, DASHBOARD_PASSWORD)
+        authed = bool(submitted) and _safe_eq(submitted, DASHBOARD_PASSWORD)
     elif API_KEY:
-        authed = bool(submitted) and hmac.compare_digest(submitted, API_KEY)
+        authed = bool(submitted) and _safe_eq(submitted, API_KEY)
 
     if authed:
         session["dashboard_authed"] = True
         _log_request(302)
         return redirect(url_for("dashboard"))
 
+    _login_record_failure(_ip)
     _log_request(401)
     return render_template("dashboard_login.html", error="Incorrect password."), 401
 
@@ -1780,15 +1765,26 @@ def dashboard():
         # browser-native Basic Auth so both paths work consistently.
         if not session.get("dashboard_authed"):
             auth = request.authorization
+            # Same brute-force throttle as the /dashboard/login form: this
+            # Basic-auth path used to allow unlimited password guesses.  Only
+            # requests that actually SUPPLY credentials count (the browser's
+            # first, credential-less request just triggers the prompt).
+            _ip = _client_ip()
+            if auth is not None and _login_throttled(_ip):
+                _log_request(429)
+                return ("Too many failed attempts. Try again in a few minutes.", 429,
+                        {"Content-Type": "text/plain; charset=utf-8"})
             ok = (
                 auth is not None
                 and auth.username == "admin"
-                and hmac.compare_digest(auth.password or "", DASHBOARD_PASSWORD)
+                and _safe_eq(auth.password or "", DASHBOARD_PASSWORD)
             )
             if ok:
                 # Promote to a session so subsequent requests don't re-prompt.
                 session["dashboard_authed"] = True
             else:
+                if auth is not None:
+                    _login_record_failure(_ip)
                 _log_request(401)
                 return (
                     "",
@@ -1809,9 +1805,16 @@ def dashboard():
         key_header = request.headers.get("X-BackupSys-Key", "").strip()
         if not session.get("dashboard_authed"):
             provided = key_param or key_header
-            if provided and hmac.compare_digest(provided, API_KEY):
+            _ip = _client_ip()
+            if provided and _login_throttled(_ip):
+                _log_request(429)
+                return ("Too many failed attempts. Try again in a few minutes.", 429,
+                        {"Content-Type": "text/plain; charset=utf-8"})
+            if provided and _safe_eq(provided, API_KEY):
                 session["dashboard_authed"] = True
             else:
+                if provided:
+                    _login_record_failure(_ip)
                 _log_request(401)
                 # Return 401 whether or not a key was provided — never redirect
                 # when API_KEY auth is the active mechanism.
@@ -1855,17 +1858,17 @@ def dashboard():
     for r in machine_rows_data:
         machine_html_parts.append(
             f'<div class="machine">'
-            f'<div class="name">💻 {r["machine"]}</div>'
+            f'<div class="name">💻 {_esc(r["machine"])}</div>'
             f'<div class="detail">'
-            f'✅ {r["ok"] or 0} &nbsp; ❌ {r["err"] or 0} &nbsp; total {r["total"]}'
+            f'✅ {_esc(r["ok"] or 0)} &nbsp; ❌ {_esc(r["err"] or 0)} &nbsp; total {_esc(r["total"])}'
             f'</div>'
-            f'<div class="detail ts">Last: {(r["last_seen"] or "")[:19]}</div>'
+            f'<div class="detail ts">Last: {_esc((r["last_seen"] or "")[:19])}</div>'
             f'</div>'
         )
     machine_rows_html = "\n".join(machine_html_parts) or '<div class="machine"><div class="detail">No events yet.</div></div>'
 
     # ── Recent events ───────────────────────────────────────────────────────
-    limit = min(int(request.args.get("limit", 200)), 1000)
+    limit = _clamp_limit(request.args.get("limit", 200), 200, 1000)
     events = db.execute(
         "SELECT * FROM backup_events ORDER BY id DESC LIMIT ?", (limit,)
     ).fetchall()
@@ -1873,18 +1876,21 @@ def dashboard():
     def _pill(status: str) -> str:
         cls = {"success": "ok", "failure": "err"}.get(status, "can")
         icon = {"success": "✅", "failure": "❌", "cancelled": "⏹"}.get(status, "•")
-        return f'<span class="pill {cls}">{icon} {status}</span>'
+        return f'<span class="pill {cls}">{icon} {_esc(status)}</span>'
 
     event_rows_parts = []
     for e in events:
-        ts       = (e["received_at"] or "")[:19]
-        machine  = e["machine_id"] or "—"
-        watch    = e["watch_name"] or "—"
+        # Every value below comes from a client-supplied event: escape it, the
+        # template inserts these fragments with |safe (stored XSS otherwise).
+        ts       = _esc((e["received_at"] or "")[:19])
+        machine  = _esc(e["machine_id"] or "—")
+        watch    = _esc(e["watch_name"] or "—")
         status   = e["status"] or "unknown"
-        files    = e["files_copied"] if e["files_copied"] is not None else "—"
-        size     = _fmt_bytes(e["bytes_copied"])
+        files    = _esc(e["files_copied"] if e["files_copied"] is not None else "—")
+        size     = _esc(_fmt_bytes(e["bytes_copied"]))
         err_txt  = e["error"] or ""
-        err_cell = f'<td class="error-cell" title="{err_txt}">{err_txt[:80]}</td>' if err_txt else "<td>—</td>"
+        err_cell = (f'<td class="error-cell" title="{_esc(err_txt)}">{_esc(err_txt[:80])}</td>'
+                    if err_txt else "<td>—</td>")
         event_rows_parts.append(
             f"<tr>"
             f'<td class="ts">{ts}</td>'
@@ -1964,6 +1970,11 @@ app.register_blueprint(v1)
 #                        runs safe migrations; idempotent on every restart.
 _check_startup_env()
 _init_db()
+if LEGACY_SIGS_ALLOWED:
+    logger.warning(
+        "Legacy v1 request signatures are still accepted (BACKUPSYS_ALLOW_LEGACY_SIGS). "
+        "v1 requests can be replayed with a fresh timestamp; set it to 0 once all "
+        "clients send X-BackupSys-Signature-Version: 2.")
 
 
 if __name__ == "__main__":

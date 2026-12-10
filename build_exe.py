@@ -28,7 +28,7 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 # ── Python version guard ──────────────────────────────────────────────────────
-# PyInstaller 6+ requires Python 3.8+; PyQt5 on Windows needs 3.8+ as well.
+# PyInstaller 6+ requires Python 3.8+; PyQt6 on Windows needs 3.8+ as well.
 if sys.version_info < (3, 8):
     print(f"❌ Python 3.8 or newer is required to build BackupSystem.")
     print(f"   You are running Python {sys.version.split()[0]}.")
@@ -125,10 +125,6 @@ _BLANK_CONFIG = {
     "dest_sftp":  {"host": "", "port": 22, "username": "", "password": "", "remote_path": ""},
     "dest_ftp":   {"host": "", "port": 21, "username": "", "password": "", "use_tls": True},
     "dest_https": {"url": "", "token": "", "verify_ssl": True},
-    "dest_webdav": {
-        "url": "", "username": "", "password": "", "webdav_root": "",
-        "remote_path": "", "verify_ssl": True,
-    },
     "dest_rclone": {"remote": "", "path": "/backups"},
     "dest_cloud":  {"provider": "gdrive", "folder_id": "", "folder_name": "My Drive (root)"},
 }
@@ -257,6 +253,12 @@ args = [
     "--hidden-import", "watchdog.observers",
     "--hidden-import", "watchdog.observers.polling",
     "--hidden-import", "watchdog.events",
+    # handlers/ is imported lazily inside watcher._Handler — make sure it is bundled
+    "--hidden-import", "handlers.base",
+    "--hidden-import", "handlers.add_handler",
+    "--hidden-import", "handlers.delete_handler",
+    "--hidden-import", "handlers.modify_handler",
+    "--hidden-import", "handlers.rename_handler",
     # cryptography: --hidden-import alone misses compiled OpenSSL backends;
     # --collect-all ensures Fernet/AES/HMAC all work inside the .exe.
     "--collect-all", "cryptography",
@@ -285,8 +287,6 @@ args = [
     # OS keyring / saved-password storage
     "--hidden-import",  "keyring",
     "--hidden-import",  "keyring.backends.Windows",
-    # WebDAV / Nextcloud destination
-    "--collect-all",    "webdavclient3",
     str(MAIN_PATH),
 ]
 

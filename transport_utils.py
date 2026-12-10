@@ -33,8 +33,11 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Optional
+import base64
 import hashlib
 import io
+import operator
+import threading
 
 # Suppress console-window pop-ups on Windows for every subprocess call.
 _NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -104,7 +107,6 @@ try:
     from credential_store import (
         get_sftp_password as _cred_sftp,
         get_ftp_password  as _cred_ftp,
-        get_webdav_password as _cred_webdav,
     )
     _CRED_STORE = True
 except ImportError:
@@ -112,6 +114,236 @@ except ImportError:
 
 
 # ─── SFTP ─────────────────────────────────────────────────────────────────────
+
+def _pin_known_key_types(transport, known_hosts, host_id) -> None:
+    """Offer only the host-key types already stored for *host_id*.
+
+    The stored-key comparison looks the key up BY TYPE.  A server (or a
+    man-in-the-middle) that presented a different type than the one on file
+    found no stored key to compare against and was accepted without any
+    check.  Restricting negotiation to the stored types closes that gap.
+    """
+    try:
+        stored = known_hosts.lookup(host_id)
+        if not stored:
+            return
+        allowed = set(stored.keys())
+        if "ssh-rsa" in allowed:
+            # paramiko names an RSA host key "ssh-rsa" but negotiates it as
+            # rsa-sha2-256 / rsa-sha2-512 - without this the pin was a no-op
+            # for RSA hosts.
+            allowed |= {"rsa-sha2-256", "rsa-sha2-512"}
+        sec = transport.get_security_options()
+        types = [t for t in sec.key_types if t in allowed]
+        if types:
+            sec.key_types = types
+    except Exception:
+        logger.debug("[sftp] could not pin host-key types for %s", host_id, exc_info=True)
+
+
+# ── SFTP host-key verification (one implementation for every SFTP code path) ──
+#
+# upload_to_sftp, test_sftp_connection, download_from_sftp and the free-space
+# pre-flight all go through _connect_verified().  Earlier each path carried its
+# own copy of the check, the copies drifted apart, and two of them (download,
+# pre-flight) never verified the server at all.
+
+_KNOWN_HOSTS_LOCK = threading.Lock()
+_TMP_PREFIX = ".backupsys-"          # same prefix config_manager uses for temp files
+
+
+def _known_hosts_file() -> Path:
+    return Path.home() / ".backupsys_known_hosts"
+
+
+def sftp_host_id(host: str, port: int) -> str:
+    """Name a host is stored under in the known-hosts file (OpenSSH style)."""
+    return f"[{host}]:{port}" if int(port) != 22 else host
+
+
+def verify_host_key(presented_type: str, presented_key, stored_keys,
+                    equal=operator.eq) -> str:
+    """Decide whether a presented host key is acceptable.  Pure: no paramiko.
+
+    *stored_keys* maps key type -> key for everything on file for this host
+    (empty / None when the host has never been seen).  Returns:
+
+      "new"       nothing on file for this host (trust-on-first-use applies)
+      "ok"        a key of the SAME type is on file and it is identical
+      "mismatch"  anything else - including a key of a type that is NOT on
+                  file.  Once a host has any stored key, a presented key of a
+                  different type is a mismatch, never a "new host": treating
+                  it as new let a man-in-the-middle pick an unpinned key type.
+    """
+    if not stored_keys:
+        return "new"
+    stored = stored_keys.get(presented_type)
+    if stored is None:
+        return "mismatch"
+    try:
+        return "ok" if equal(stored, presented_key) else "mismatch"
+    except Exception:
+        return "mismatch"
+
+
+def _fingerprint(key) -> str:
+    """OpenSSH-style 'SHA256:...' fingerprint of a paramiko key ('' if unknown)."""
+    try:
+        digest = hashlib.sha256(key.asbytes()).digest()
+        return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
+    except Exception:
+        return ""
+
+
+def first_use_allowed(fingerprint: str, sftp_config: Optional[dict]) -> tuple:
+    """Policy for a host with nothing on file.  Pure.  Returns (allowed, reason).
+
+    * ``host_key_fingerprint`` in the SFTP config pins the expected
+      fingerprint ("SHA256:..." as printed by ``ssh-keygen -lf``): the first
+      connection must present exactly that key.
+    * ``strict_host_key`` true refuses trust-on-first-use altogether (the key
+      must already be in the known-hosts file).
+    * otherwise trust-on-first-use, as before.
+    """
+    cfg = sftp_config or {}
+    pinned = str(cfg.get("host_key_fingerprint") or "").strip()
+    if pinned:
+        norm = lambda s: s.removeprefix("SHA256:").rstrip("=")
+        if fingerprint and norm(pinned) == norm(fingerprint):
+            return True, ""
+        return False, (f"the server's key fingerprint ({fingerprint or 'unknown'}) "
+                       f"does not match the host_key_fingerprint in the SFTP settings")
+    if cfg.get("strict_host_key"):
+        return False, ("this host is not in the known-hosts file and strict host-key "
+                       "checking is on (add its key, or set host_key_fingerprint)")
+    return True, ""
+
+
+def _stored_keys_for(known_hosts, host_id: str) -> dict:
+    stored = known_hosts.lookup(host_id)
+    if not stored:
+        return {}
+    return {t: stored.get(t) for t in stored.keys()}
+
+
+def _load_known_hosts(paramiko, path: Path):
+    """Load the known-hosts file.  A missing file is an empty store; an
+    unreadable one raises OSError.
+
+    Fail closed: the old code ignored a load error, saw an empty store, treated
+    every host as new, trusted whatever key was presented and then overwrote
+    the file with that single entry - so a locked or damaged file silently
+    disabled man-in-the-middle protection for every host.
+    """
+    kh = paramiko.HostKeys()
+    try:
+        kh.load(str(path))
+    except FileNotFoundError:
+        pass
+    return kh
+
+
+def _save_known_hosts(known_hosts, path: Path) -> None:
+    """Persist the store atomically (temp file + os.replace)."""
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=_TMP_PREFIX, suffix=".tmp")
+    os.close(fd)
+    try:
+        known_hosts.save(tmp)
+        if os.path.getsize(tmp) == 0:
+            return          # nothing was written; never replace the store with an empty file
+        try:                # persist the contents before the rename (power loss)
+            _fd = os.open(tmp, os.O_RDWR)
+            try:
+                os.fsync(_fd)
+            finally:
+                os.close(_fd)
+        except OSError:
+            pass
+        os.replace(tmp, str(path))
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _connect_verified(paramiko, host: str, port: int, sftp_config: Optional[dict] = None,
+                      window_size: Optional[int] = None, packet_size: Optional[int] = None):
+    """Open an SSH transport whose host key has been verified.  No credentials
+    are sent before this returns.
+
+    Returns ``(transport, "")`` on success or ``(None, reason)`` when the
+    server must not be trusted.  Network / SSH errors propagate, so callers'
+    existing ``except`` clauses still apply.  The returned transport is open;
+    the caller closes it.
+    """
+    path = _known_hosts_file()
+    try:
+        known_hosts = _load_known_hosts(paramiko, path)
+    except Exception as e:
+        return None, (f"cannot read the SFTP known-hosts file {path} ({e}); refusing to "
+                      f"connect because the server's identity cannot be verified")
+
+    host_id = sftp_host_id(host, port)
+    transport = paramiko.Transport((host, port))
+    try:
+        if window_size:
+            transport.default_window_size = window_size
+        if packet_size:
+            transport.default_max_packet_size = packet_size
+        _pin_known_key_types(transport, known_hosts, host_id)
+        transport.connect()          # key exchange only - authentication follows
+
+        key = transport.get_remote_server_key()
+        key_type = key.get_name()
+        verdict = verify_host_key(key_type, key, _stored_keys_for(known_hosts, host_id))
+
+        if verdict == "new":
+            fp = _fingerprint(key)
+            allowed, why = first_use_allowed(fp, sftp_config)
+            if not allowed:
+                raise _HostKeyRejected(f"SFTP host key for {host}:{port} was not accepted: {why}.")
+            # Re-read under a lock: another watch may have just stored this
+            # host, in which case ITS key is the one to compare against.
+            with _KNOWN_HOSTS_LOCK:
+                fresh = _load_known_hosts(paramiko, path)
+                verdict = verify_host_key(key_type, key, _stored_keys_for(fresh, host_id))
+                if verdict == "new":
+                    fresh.add(host_id, key_type, key)
+                    try:
+                        _save_known_hosts(fresh, path)
+                    except Exception as e:
+                        logger.warning("[sftp] could not save host key for %s: %s", host_id, e)
+                    logger.warning("[sftp] trusting new host key for %s on first use: %s %s",
+                                   host_id, key_type, fp or "(fingerprint unavailable)")
+                    verdict = "ok"
+
+        if verdict != "ok":
+            raise _HostKeyRejected(
+                f"SFTP host key mismatch for {host}:{port} - the server's key "
+                "does not match the one on file, which may indicate a "
+                "man-in-the-middle attack. If the server was legitimately "
+                f"reinstalled, delete its entry from {path} and reconnect.")
+        return transport, ""
+    except _HostKeyRejected as e:
+        try:
+            transport.close()
+        except Exception:
+            pass
+        return None, str(e)
+    except BaseException:
+        try:
+            transport.close()
+        except Exception:
+            pass
+        raise
+
+
+class _HostKeyRejected(Exception):
+    pass
+
 
 def upload_to_sftp(local_dir: str, sftp_config: dict, progress_cb=None, verify=False,
                    max_retries: int = 3) -> dict:
@@ -124,11 +356,6 @@ def upload_to_sftp(local_dir: str, sftp_config: dict, progress_cb=None, verify=F
     progress_cb(bytes_done, total_bytes, filename) — optional, called per chunk.
     verify — optional, if True, verify uploaded files by comparing MD5 of first 8192 bytes.
     """
-    try:
-        import paramiko
-    except ImportError:
-        return {"ok": False, "error": "paramiko not installed — run: pip install paramiko"}
-
     host       = sftp_config.get("host", "").strip()
     port       = int(sftp_config.get("port", 22))
     # Accept both "username" (transport_utils convention) and "user" (desktop_app convention)
@@ -146,6 +373,13 @@ def upload_to_sftp(local_dir: str, sftp_config: dict, progress_cb=None, verify=F
     if not username:
         return {"ok": False, "error": "SFTP username not configured"}
 
+    # Validate the config first so a misconfigured watch gets the specific
+    # error even on machines where paramiko is missing.
+    try:
+        import paramiko
+    except ImportError:
+        return {"ok": False, "error": "paramiko not installed — run: pip install paramiko"}
+
     transport = None
     sftp      = None
 
@@ -155,48 +389,14 @@ def upload_to_sftp(local_dir: str, sftp_config: dict, progress_cb=None, verify=F
     _WIN_SIZE = 33 * 1024 * 1024   # 33 MB window
     _PKT_SIZE = 32 * 1024           # 32 KB max packet (SSH spec limit)
 
-    # ── Host-key store (trust-on-first-use) ───────────────────────────────────
-    # Stored in ~/.backupsys_known_hosts so we detect server fingerprint changes.
-    # On first connect we accept and persist the key; on subsequent connects we
-    # reject mismatches to prevent man-in-the-middle attacks.
-    _known_hosts_path = Path.home() / ".backupsys_known_hosts"
-    _known_hosts = paramiko.HostKeys()
-    if _known_hosts_path.exists():
-        try:
-            _known_hosts.load(_known_hosts_path)
-        except Exception:
-            pass
-
     try:
-        transport = paramiko.Transport((host, port))
-        transport.default_window_size     = _WIN_SIZE
-        transport.default_max_packet_size = _PKT_SIZE
-        transport.connect()  # TCP only — auth follows
-
-        # ── Host key verification ─────────────────────────────────────────────
-        _host_key = transport.get_remote_server_key()
-        _host_id  = f"[{host}]:{port}" if port != 22 else host
-        _stored   = _known_hosts.lookup(_host_id)
-        if _stored:
-            _stored_key = _stored.get(_host_key.get_name())
-            if _stored_key and _stored_key != _host_key:
-                transport.close()
-                return {
-                    "ok": False,
-                    "error": (
-                        f"SFTP host key mismatch for {host}:{port} — "
-                        "the server's fingerprint has changed, which may indicate a "
-                        "man-in-the-middle attack. If the server was legitimately "
-                        f"reinstalled, delete the entry from {_known_hosts_path} and reconnect."
-                    ),
-                }
-        else:
-            # First connect — trust and persist this key (TOFU)
-            _known_hosts.add(_host_id, _host_key.get_name(), _host_key)
-            try:
-                _known_hosts.save(str(_known_hosts_path))
-            except Exception:
-                pass  # best-effort; don't fail the backup over this
+        # Host-key verification (trust-on-first-use, pinned afterwards) -
+        # see _connect_verified().  No credential is sent before it passes.
+        transport, _hk_err = _connect_verified(
+            paramiko, host, port, sftp_config,
+            window_size=_WIN_SIZE, packet_size=_PKT_SIZE)
+        if transport is None:
+            return {"ok": False, "error": _hk_err}
 
         # Key-based auth
         if key_path and Path(key_path).exists():
@@ -260,9 +460,13 @@ def upload_to_sftp(local_dir: str, sftp_config: dict, progress_cb=None, verify=F
             remote_file = f"{remote_base}/{ld.name}/{str(rel).replace(os.sep, '/')}"
             remote_dir  = str(Path(remote_file).parent).replace("\\", "/")
             _mkdir_p(remote_dir)
+            _file_base = _bytes_done
             try:
                 def _do_upload_sftp():
                     nonlocal _bytes_done
+                    # A retry re-sends the file from byte 0: forget what the
+                    # failed attempt already counted, or progress overshoots.
+                    _bytes_done = _file_base
                     with open(str(fp), "rb") as fh:
                         if progress_cb:
                             f_handle = sftp.open(remote_file, "wb")
@@ -279,6 +483,19 @@ def upload_to_sftp(local_dir: str, sftp_config: dict, progress_cb=None, verify=F
                                         pass
                             finally:
                                 f_handle.close()
+                            # putfo() confirms the remote size; this write loop
+                            # did not, so a silently truncated upload counted
+                            # as success.  Raising lets the retry re-send it.
+                            # (Only when the server reports a size: some omit
+                            # st_size, and that must not fail every upload.)
+                            try:
+                                _rsize = sftp.stat(remote_file).st_size
+                            except Exception:
+                                _rsize = None
+                            if isinstance(_rsize, int) and _rsize != fp.stat().st_size:
+                                raise IOError(
+                                    f"size mismatch after upload: remote {_rsize} "
+                                    f"!= local {fp.stat().st_size}")
                         else:
                             sftp.putfo(fh, remote_file, file_size=fp.stat().st_size)
                 _retry_with_backoff(
@@ -290,6 +507,7 @@ def upload_to_sftp(local_dir: str, sftp_config: dict, progress_cb=None, verify=F
                     _bytes_done += fp.stat().st_size
                 uploaded += 1
             except Exception as e:
+                _bytes_done = _file_base   # failed file: drop its partial count
                 logger.warning(f"[sftp] Failed to upload {rel}: {e}")
 
         logger.info(f"[sftp] Uploaded {uploaded} file(s) to {host}:{remote_base}/{ld.name}")
@@ -320,6 +538,11 @@ def upload_to_sftp(local_dir: str, sftp_config: dict, progress_cb=None, verify=F
                 rel = fp.relative_to(ld)
                 remote_file = f"{remote_base}/{ld.name}/{str(rel).replace(os.sep, '/')}"
                 try:
+                    _rsize = sftp.stat(remote_file).st_size
+                    if isinstance(_rsize, int) and _rsize != fp.stat().st_size:
+                        warnings.append(
+                            f"Size mismatch for {rel}: remote {_rsize} != local {fp.stat().st_size}")
+                        continue
                     local_md5 = hashlib.md5()
                     with open(str(fp), 'rb') as f:
                         local_md5.update(f.read(8192))
@@ -357,6 +580,56 @@ def upload_to_sftp(local_dir: str, sftp_config: dict, progress_cb=None, verify=F
 
 
 # ─── FTP / FTPS ───────────────────────────────────────────────────────────────
+
+def _ftp_read_head(ftp, name: str, n: int = 8192) -> bytes:
+    """First *n* bytes of the remote file *name* in the current directory.
+
+    The verification only compares the first 8 KB, but it used to run
+    ``retrbinary`` and simply ignore everything after them: every file of the
+    backup was downloaded IN FULL (gigabytes over a slow link) just to hash 8 KB.
+    This opens the transfer, reads what it needs and closes the data
+    connection; the server then answers 426/451 (transfer cut short) or 226,
+    and either reply is fine.
+    """
+    import ftplib
+    ftp.voidcmd("TYPE I")      # binary: ASCII mode would rewrite line endings
+    conn = ftp.transfercmd(f"RETR {name}")
+    buf = b""
+    try:
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                break
+            buf += chunk
+    finally:
+        conn.close()
+    try:
+        ftp.voidresp()
+    except (ftplib.error_temp, ftplib.error_perm, ftplib.error_reply):
+        pass    # we closed the data connection on purpose
+    return buf
+
+
+class _CountingReader:
+    """File-like wrapper for ftplib.storbinary() that reports the bytes read.
+
+    The previous inline version stored a plain function in a class dict, which
+    Python binds as a method: read(blocksize) then received the object as its
+    first argument and crashed with "'int' object has no attribute 'read'".
+    Every FTP/FTPS upload that had a progress callback (i.e. every upload from
+    the app) failed for that reason.
+    """
+
+    def __init__(self, fh, on_bytes):
+        self._fh = fh
+        self._on_bytes = on_bytes
+
+    def read(self, size=-1):
+        chunk = self._fh.read(size)
+        if chunk:
+            self._on_bytes(len(chunk))
+        return chunk
+
 
 def upload_to_ftp(local_dir: str, ftp_config: dict, progress_cb=None, verify=False,
                   max_retries: int = 3) -> dict:
@@ -430,25 +703,37 @@ def upload_to_ftp(local_dir: str, ftp_config: dict, progress_cb=None, verify=Fal
                 ("/" + "/".join(parts[:-1])) if len(parts) > 1 else ""
             )
             _ftp_makedirs(remote_dir)
+            _file_base = _bytes_done
             try:
                 ftp.cwd("/" + remote_dir.lstrip("/"))
                 def _do_upload_ftp():
+                    nonlocal _bytes_done
+                    _bytes_done = _file_base   # a retry starts the file over
                     if progress_cb:
+                        def _count(n):
+                            nonlocal _bytes_done
+                            _bytes_done += n
+                            try:
+                                progress_cb(_bytes_done, _total_bytes, fp.name)
+                            except Exception:
+                                pass
                         with open(fp, "rb") as _raw_f:
-                            def _cb_read(bs=_FTP_BLOCK, _f=_raw_f):
-                                chunk = _f.read(bs)
-                                if chunk:
-                                    nonlocal _bytes_done
-                                    _bytes_done += len(chunk)
-                                    try:
-                                        progress_cb(_bytes_done, _total_bytes, fp.name)
-                                    except Exception:
-                                        pass
-                                return chunk
-                            ftp.storbinary(f"STOR {fp.name}", type('R', (), {'read': _cb_read})(), blocksize=_FTP_BLOCK)
+                            ftp.storbinary(f"STOR {fp.name}", _CountingReader(_raw_f, _count),
+                                           blocksize=_FTP_BLOCK)
                     else:
                         with open(fp, "rb") as f:
                             ftp.storbinary(f"STOR {fp.name}", f, blocksize=_FTP_BLOCK)
+                    # Confirm the server stored every byte (best effort: not
+                    # every server implements SIZE).  A short file raises, so
+                    # the retry re-sends it instead of counting it as uploaded.
+                    try:
+                        _rsize = ftp.size(fp.name)
+                    except (ftplib.error_perm, ftplib.error_reply, ftplib.error_temp):
+                        _rsize = None
+                    if isinstance(_rsize, int) and _rsize != fp.stat().st_size:
+                        raise IOError(
+                            f"size mismatch after upload: remote {_rsize} "
+                            f"!= local {fp.stat().st_size}")
                 _retry_with_backoff(
                     _do_upload_ftp,
                     max_retries=max_retries,
@@ -458,6 +743,7 @@ def upload_to_ftp(local_dir: str, ftp_config: dict, progress_cb=None, verify=Fal
                     _bytes_done += fp.stat().st_size
                 uploaded += 1
             except Exception as e:
+                _bytes_done = _file_base   # failed file: drop its partial count
                 logger.warning(f"[ftp] Failed to upload {rel}: {e}")
 
         proto = "FTPS" if use_tls else "FTP"
@@ -492,12 +778,19 @@ def upload_to_ftp(local_dir: str, ftp_config: dict, progress_cb=None, verify=Fal
                 )
                 try:
                     ftp.cwd("/" + remote_dir.lstrip("/"))
-                    data = io.BytesIO()
-                    def cb(chunk):
-                        if data.tell() < 8192:
-                            data.write(chunk)
-                    ftp.retrbinary(f"RETR {fp.name}", cb)
-                    remote_data = data.getvalue()[:8192]
+                    # Size first, exactly like the SFTP verification: it is one
+                    # cheap command and the only check that notices a file cut
+                    # off after the first 8 KB (the hash below covers only that).
+                    # Not every server implements SIZE; then fall through.
+                    try:
+                        _rsize = ftp.size(fp.name)
+                    except (ftplib.error_perm, ftplib.error_reply, ftplib.error_temp):
+                        _rsize = None
+                    if isinstance(_rsize, int) and _rsize != fp.stat().st_size:
+                        warnings.append(
+                            f"Size mismatch for {rel}: remote {_rsize} != local {fp.stat().st_size}")
+                        continue
+                    remote_data = _ftp_read_head(ftp, fp.name, 8192)
                     remote_md5 = hashlib.md5(remote_data)
                     local_md5 = hashlib.md5()
                     with open(str(fp), 'rb') as f:
@@ -518,11 +811,14 @@ def upload_to_ftp(local_dir: str, ftp_config: dict, progress_cb=None, verify=Fal
     except Exception as e:
         return {"ok": False, "error": str(e)}
     finally:
-        try:
-            if ftp:
+        if ftp:
+            try:
                 ftp.quit()
-        except Exception:
-            pass
+            except Exception:
+                try:        # quit() failed (dead control connection): free the socket
+                    ftp.close()
+                except Exception:
+                    pass
 
 
 
@@ -573,9 +869,7 @@ def upload_to_https(local_dir: str, https_config: dict, progress_cb=None,
     host      = parsed.netloc
     # Always POST to /backup/upload regardless of whatever trailing path the
     # user may have appended to the configured URL.  Strip any trailing slash
-    # from the configured path and append the canonical upload sub-path so
-    # upload and restore endpoints (GET /manifest, GET /files/<path>) share
-    # a common base URL.
+    # from the configured path and append the canonical upload sub-path.
     _base_path = parsed.path.rstrip("/")
     path_qs    = _base_path + "/backup/upload"
     use_https  = parsed.scheme.lower() == "https"
@@ -583,7 +877,7 @@ def upload_to_https(local_dir: str, https_config: dict, progress_cb=None,
     ld           = Path(local_dir)
     uploaded     = 0
     errors       = []
-    _all_files   = [fp for fp in ld.rglob("*") if fp.is_file() and fp.name not in _SKIP]
+    _all_files   = [fp for fp in ld.rglob("*") if fp.is_file() and fp.name not in _SKIP and not is_os_junk(fp.name)]
     _total_bytes = sum(fp.stat().st_size for fp in _all_files)
     _bytes_done  = 0
 
@@ -641,8 +935,10 @@ def upload_to_https(local_dir: str, https_config: dict, progress_cb=None,
                     if use_https
                     else http.client.HTTPConnection(host, timeout=120)
                 )
-                status = _stream_multipart(conn, _fp, _rel)
-                conn.close()
+                try:
+                    status = _stream_multipart(conn, _fp, _rel)
+                finally:
+                    conn.close()   # a failed attempt used to leak its socket
                 if status not in (200, 201, 202, 204):
                     raise OSError(f"HTTP {status}")
                 return status
@@ -751,7 +1047,7 @@ def check_remote_free_space(dest_type: str, cfg: dict, needed_bytes: int) -> dic
     """Check free space on a remote backup destination before uploading.
 
     Args:
-        dest_type:    One of: sftp, ftp, ftps, webdav, rclone, cloud, https
+        dest_type:    One of: sftp, ftp, ftps, rclone, cloud, https
         cfg:          Full config dict (same structure as the watch/global config).
         needed_bytes: Estimated bytes the backup will consume on the remote.
 
@@ -772,7 +1068,9 @@ def check_remote_free_space(dest_type: str, cfg: dict, needed_bytes: int) -> dic
         host         = sftp_cfg.get("host", "").strip()
         port         = int(sftp_cfg.get("port", 22))
         username     = (sftp_cfg.get("username") or sftp_cfg.get("user", "")).strip()
-        password     = sftp_cfg.get("password") or sftp_cfg.get("pass", "")
+        # Same lookup as upload_to_sftp(): with the password in the OS keyring
+        # the config value is blank and this check used to fail to log in.
+        password     = _cred_sftp(sftp_cfg) if _CRED_STORE else (sftp_cfg.get("password") or sftp_cfg.get("pass", ""))
         key_path     = (sftp_cfg.get("key_path") or sftp_cfg.get("keyfile", "")).strip()
         key_pass     = sftp_cfg.get("key_passphrase") or sftp_cfg.get("key_pass", "")
         remote_path  = (sftp_cfg.get("remote_path") or sftp_cfg.get("path", "/")).rstrip("/") or "/"
@@ -782,37 +1080,45 @@ def check_remote_free_space(dest_type: str, cfg: dict, needed_bytes: int) -> dic
 
         try:
             import paramiko
-            transport = paramiko.Transport((host, port))
-            transport.connect()
-            if key_path and Path(key_path).exists():
-                for key_cls in (paramiko.RSAKey, paramiko.Ed25519Key, paramiko.ECDSAKey):
-                    try:
-                        pkey = key_cls.from_private_key_file(key_path, password=key_pass or None)
-                        transport.auth_publickey(username, pkey)
-                        break
-                    except Exception:
-                        continue
-            else:
-                transport.auth_password(username, password)
-
-            if not transport.is_authenticated():
-                transport.close()
+            transport, _hk_err = _connect_verified(paramiko, host, port, sftp_cfg)
+            if transport is None:
+                # Never send credentials to an unverified server.  The upload
+                # itself will report the host-key problem.
+                logger.warning("[space-check] SFTP skipped: %s", _hk_err)
                 return _OK
-
-            sftp = paramiko.SFTPClient.from_transport(transport)
             try:
-                stat = sftp.statvfs(remote_path)
-                free = stat.f_bavail * stat.f_frsize
-            except (AttributeError, IOError):
-                # Server doesn't support statvfs — fall back to root
-                try:
-                    stat = sftp.statvfs("/")
-                    free = stat.f_bavail * stat.f_frsize
-                except Exception:
-                    sftp.close(); transport.close()
+                if key_path and Path(key_path).exists():
+                    for key_cls in (paramiko.RSAKey, paramiko.Ed25519Key, paramiko.ECDSAKey):
+                        try:
+                            pkey = key_cls.from_private_key_file(key_path, password=key_pass or None)
+                            transport.auth_publickey(username, pkey)
+                            break
+                        except Exception:
+                            continue
+                else:
+                    transport.auth_password(username, password)
+
+                if not transport.is_authenticated():
                     return _OK
-            sftp.close()
-            transport.close()
+
+                sftp = paramiko.SFTPClient.from_transport(transport)
+                try:
+                    try:
+                        stat = sftp.statvfs(remote_path)
+                        free = stat.f_bavail * stat.f_frsize
+                    except (AttributeError, IOError):
+                        # Server doesn't support statvfs — fall back to root
+                        try:
+                            stat = sftp.statvfs("/")
+                            free = stat.f_bavail * stat.f_frsize
+                        except Exception:
+                            return _OK
+                finally:
+                    sftp.close()
+            finally:
+                # Any failure above (auth, channel, statvfs) used to leave the
+                # verified transport - and its thread/socket - open.
+                transport.close()
 
             if free < _needed:
                 return {
@@ -838,7 +1144,7 @@ def check_remote_free_space(dest_type: str, cfg: dict, needed_bytes: int) -> dic
         host        = ftp_cfg.get("host", "").strip()
         port        = int(ftp_cfg.get("port", 21))
         username    = (ftp_cfg.get("username") or ftp_cfg.get("user", "")).strip()
-        password    = ftp_cfg.get("password") or ftp_cfg.get("pass", "")
+        password    = _cred_ftp(ftp_cfg) if _CRED_STORE else (ftp_cfg.get("password") or ftp_cfg.get("pass", ""))
         use_tls     = bool(ftp_cfg.get("use_tls", dest_type == "ftps"))
 
         if not host:
@@ -848,6 +1154,9 @@ def check_remote_free_space(dest_type: str, cfg: dict, needed_bytes: int) -> dic
             ftp_cls = ftplib.FTP_TLS if use_tls else ftplib.FTP
             with ftp_cls(timeout=15) as ftp:
                 ftp.connect(host, port, timeout=15)
+                # AVBL (and PBSZ/PROT) are refused before login (530), so the
+                # check never ran and always fell through as "unsupported".
+                ftp.login(username, password)
                 if use_tls:
                     ftp.prot_p()
                 # AVBL is a non-standard but widely supported extension
@@ -869,71 +1178,6 @@ def check_remote_free_space(dest_type: str, cfg: dict, needed_bytes: int) -> dic
                     return _OK  # AVBL not supported by this server
         except Exception as e:
             logger.warning("[space-check] FTP AVBL check failed (non-fatal): %s", e)
-            return _OK
-
-    # ── WebDAV — DAV:quota-available-bytes PROPFIND ───────────────────────────
-    if dest_type == "webdav":
-        webdav_cfg  = cfg.get("dest_webdav", {})
-        url_base    = (webdav_cfg.get("url") or "").rstrip("/")
-        username    = (webdav_cfg.get("username") or webdav_cfg.get("user", "")).strip()
-        password    = webdav_cfg.get("password") or webdav_cfg.get("pass", "")
-        verify_ssl  = webdav_cfg.get("verify_ssl", True)
-        webdav_root = (webdav_cfg.get("webdav_root") or "").rstrip("/")
-
-        if not url_base:
-            return _OK
-
-        try:
-            import urllib.request as _ur, urllib.error, ssl, base64 as _b64
-            _creds = _b64.b64encode(f"{username}:{password}".encode()).decode()
-            _auth  = f"Basic {_creds}"
-            _ctx   = ssl.create_default_context() if verify_ssl else ssl._create_unverified_context()
-
-            propfind_body = (
-                b'<?xml version="1.0" encoding="utf-8"?>'
-                b'<D:propfind xmlns:D="DAV:">'
-                b'<D:prop>'
-                b'<D:quota-available-bytes/>'
-                b'<D:quota-used-bytes/>'
-                b'</D:prop>'
-                b'</D:propfind>'
-            )
-            target = url_base + webdav_root + "/"
-            req = _ur.Request(
-                target,
-                data=propfind_body,
-                headers={
-                    "Authorization":  _auth,
-                    "Content-Type":   "application/xml; charset=utf-8",
-                    "Depth":          "0",
-                },
-                method="PROPFIND",
-            )
-            try:
-                with _ur.urlopen(req, context=_ctx, timeout=15) as resp:
-                    body = resp.read().decode("utf-8", errors="replace")
-            except urllib.error.HTTPError as e:
-                body = e.read().decode("utf-8", errors="replace") if e.fp else ""
-
-            import re
-            m = re.search(r"<[^>]*quota-available-bytes[^>]*>(\d+)<", body)
-            if not m:
-                return _OK  # server doesn't expose quota
-            free = int(m.group(1))
-            if free < _needed:
-                return {
-                    "ok":      False,
-                    "free":    free,
-                    "error":   (
-                        f"WebDAV server has insufficient space. "
-                        f"Need ~{_human_size(_needed)}, only {_human_size(free)} free."
-                    ),
-                    "skipped": False,
-                }
-            return {"ok": True, "free": free, "error": "", "skipped": False}
-
-        except Exception as e:
-            logger.warning("[space-check] WebDAV PROPFIND quota check failed (non-fatal): %s", e)
             return _OK
 
     # ── rclone — `rclone about <remote>: --json` ─────────────────────────────
@@ -978,9 +1222,15 @@ def check_remote_free_space(dest_type: str, cfg: dict, needed_bytes: int) -> dic
 
 def _human_size(n: int) -> str:
     """Human-readable byte size (duplicated here so transport_utils is self-contained)."""
+    try:
+        n = max(0, n or 0)
+    except TypeError:
+        n = 0
     for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024:
-            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        # Compare the ROUNDED value: 1048575 B is 1023.999 KB, which printed as
+        # "1024.0 KB" instead of "1.0 MB".
+        if n < 1024 and (unit == "B" or round(n, 1) < 1024):
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
         n /= 1024
     return f"{n:.1f} PB"
 
@@ -1088,7 +1338,7 @@ def test_sftp_connection(sftp_config: dict) -> dict:
     host       = sftp_config.get("host", "").strip()
     port       = int(sftp_config.get("port", 22))
     username   = (sftp_config.get("username") or sftp_config.get("user", "")).strip()
-    password   = sftp_config.get("password") or sftp_config.get("pass", "")
+    password   = _cred_sftp(sftp_config) if _CRED_STORE else (sftp_config.get("password") or sftp_config.get("pass", ""))
     key_path   = (sftp_config.get("key_path") or sftp_config.get("keyfile", "")).strip()
     key_pass   = sftp_config.get("key_passphrase") or sftp_config.get("key_pass", "")
     remote_dir = (sftp_config.get("remote_path") or sftp_config.get("path", "/")).rstrip("/") or "/"
@@ -1100,37 +1350,11 @@ def test_sftp_connection(sftp_config: dict) -> dict:
 
     transport = None
     try:
-        transport = paramiko.Transport((host, port))
-        transport.connect()
-
-        # Host key verification — same TOFU logic as upload_to_sftp()
-        _known_hosts_path = Path.home() / ".backupsys_known_hosts"
-        _known_hosts = paramiko.HostKeys()
-        if _known_hosts_path.exists():
-            try:
-                _known_hosts.load(_known_hosts_path)
-            except Exception:
-                pass
-        _host_key = transport.get_remote_server_key()
-        _host_id  = f"[{host}]:{port}" if port != 22 else host
-        _stored   = _known_hosts.lookup(_host_id)
-        if _stored:
-            _stored_key = _stored.get(_host_key.get_name())
-            if _stored_key and _stored_key != _host_key:
-                transport.close()
-                return {
-                    "ok": False,
-                    "message": (
-                        f"Host key mismatch for {host}:{port} — fingerprint has changed. "
-                        f"If the server was reinstalled, remove its entry from {_known_hosts_path}."
-                    ),
-                }
-        else:
-            _known_hosts.add(_host_id, _host_key.get_name(), _host_key)
-            try:
-                _known_hosts.save(str(_known_hosts_path))
-            except Exception:
-                pass
+        # Same verification as upload_to_sftp(), so the test result always
+        # matches what a real backup will do.
+        transport, _hk_err = _connect_verified(paramiko, host, port, sftp_config)
+        if transport is None:
+            return {"ok": False, "message": _hk_err}
 
         if key_path and Path(key_path).exists():
             pkey = None
@@ -1188,7 +1412,7 @@ def test_ftp_connection(ftp_config: dict) -> dict:
     host     = ftp_config.get("host", "").strip()
     port     = int(ftp_config.get("port", 21))
     username = (ftp_config.get("username") or ftp_config.get("user", "")).strip()
-    password = ftp_config.get("password") or ftp_config.get("pass", "")
+    password = _cred_ftp(ftp_config) if _CRED_STORE else (ftp_config.get("password") or ftp_config.get("pass", ""))
     rpath    = (ftp_config.get("remote_path") or ftp_config.get("path", "/")).strip() or "/"
     use_tls  = bool(ftp_config.get("use_tls", True))
 
@@ -1219,11 +1443,14 @@ def test_ftp_connection(ftp_config: dict) -> dict:
     except Exception as e:
         return {"ok": False, "message": str(e)}
     finally:
-        try:
-            if ftp:
+        if ftp:
+            try:
                 ftp.quit()
-        except Exception:
-            pass
+            except Exception:
+                try:        # quit() failed (dead control connection): free the socket
+                    ftp.close()
+                except Exception:
+                    pass
 
 
 
@@ -1297,87 +1524,16 @@ def test_rclone_connection(rclone_config: dict) -> dict:
 
 def cleanup_rclone_backups(rclone_cfg: dict, retention_days: int, watch_id: str = None) -> dict:
     """
-    Remove expired backup folders from an rclone remote using `rclone lsd` + `rclone purge`.
+    DISABLED: previously removed expired folders from an rclone remote. Now a no-op.
 
     rclone_cfg: { remote | remote_name, path | remote_path }
     retention_days: integer days of retention (<=0 = noop)
     watch_id: optional prefix filter — only folders starting with this prefix are considered
     """
-    import datetime
-
-    remote_name = (rclone_cfg.get("remote") or rclone_cfg.get("remote_name", "")).strip()
-    remote_path = (rclone_cfg.get("path") or rclone_cfg.get("remote_path", "/backups")).strip()
-    if not remote_name:
-        return {"ok": False, "error": "Rclone remote name not configured"}
-
-    if retention_days <= 0:
-        return {"ok": True, "deleted": 0, "freed_bytes": 0, "remote_count": 0}
-
-    # Ensure rclone exists
-    try:
-        check = subprocess.run(["rclone", "version"], capture_output=True, text=True, timeout=15, **_NO_WINDOW)
-        if check.returncode != 0:
-            return {"ok": False, "error": "rclone not installed or not available in PATH"}
-    except FileNotFoundError:
-        return {"ok": False, "error": "rclone not installed or not available in PATH"}
-    except Exception as e:
-        return {"ok": False, "error": f"Failed to run rclone: {e}"}
-
-    dest = f"{remote_name}:{remote_path}" if remote_path else f"{remote_name}:"
-
-    try:
-        proc = subprocess.run(["rclone", "lsd", dest], capture_output=True, text=True, timeout=30, **_NO_WINDOW)
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
-
-    if proc.returncode != 0:
-        return {"ok": False, "error": f"lsd failed: {proc.stderr.strip() or proc.stdout.strip() or 'unknown error'}"}
-
-    # Local time, not UTC: backup folder names are stamped with the local-time
-    # datetime.now() in run_backup(), so the age comparison must also be local
-    # (mixing utcnow() with a local timestamp skewed pruning by the UTC offset).
-    now = datetime.datetime.now()
-    deleted = 0
-    remote_count = 0
-    errors = []
-
-    for line in proc.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        # rclone lsd output ends with the folder name
-        parts = line.split()
-        folder = parts[-1]
-        remote_count += 1
-        # Expect BackupSys folders to start with YYYYMMDD_HHMMSS
-        try:
-            ts = datetime.datetime.strptime(folder[:15], "%Y%m%d_%H%M%S")
-        except Exception:
-            # skip non-BackupSys folders
-            continue
-
-        age_days = (now - ts).days
-        if age_days <= retention_days:
-            continue
-
-        if watch_id and not folder.startswith(watch_id):
-            continue
-
-        # Attempt purge — non-fatal if one folder fails
-        target = f"{remote_name}:{remote_path.rstrip('/')}/{folder}" if remote_path else f"{remote_name}:{folder}"
-        try:
-            pur = subprocess.run(["rclone", "purge", target], capture_output=True, text=True, timeout=60, **_NO_WINDOW)
-            if pur.returncode == 0:
-                deleted += 1
-            else:
-                errors.append(f"purge failed for {folder}: {pur.stderr.strip() or pur.stdout.strip()}")
-        except Exception as e:
-            errors.append(f"purge error for {folder}: {e}")
-
-    result = {"ok": True, "deleted": deleted, "freed_bytes": 0, "remote_count": remote_count}
-    if errors:
-        result["error"] = "; ".join(errors[:5])
-    return result
+    # DISABLED (no-delete policy): BackupSys never deletes files, so no
+    # `rclone purge` is ever issued.  Expired remote folders must be removed manually.
+    logger.warning("[no-delete] cleanup_rclone_backups called — deletion is disabled; nothing removed")
+    return {"ok": True, "deleted": 0, "freed_bytes": 0, "remote_count": 0, "disabled": True}
 
 
 def cleanup_remote_backups(cfg: dict, retention_days: int, watch_id: str = None) -> dict:
@@ -1395,302 +1551,6 @@ def cleanup_remote_backups(cfg: dict, retention_days: int, watch_id: str = None)
         return cleanup_rclone_backups(rclone_cfg, retention_days, watch_id=watch_id)
     # Other remote transports: not supported — noop
     return {"ok": True, "deleted": 0}
-
-
-def upload_to_webdav(local_dir: str, webdav_config: dict, progress_cb=None,
-                     max_retries: int = 3, verify: bool = False) -> dict:
-    """
-    Upload a backup folder to a WebDAV server (Nextcloud, ownCloud, etc.).
-
-    Uses webdavclient3 if installed, otherwise falls back to stdlib urllib
-    so the feature works with zero extra dependencies.
-
-    webdav_config keys:
-        url          Full base URL, e.g. https://nextcloud.example.com
-        username     Login username
-        password     Login password
-        remote_path  Remote destination path, e.g. /backups
-        verify_ssl   bool, default True
-        webdav_root  Optional DAV root prefix.
-                     Nextcloud: /remote.php/dav/files/<USERNAME>/
-                     ownCloud:  /remote.php/webdav/
-                     Plain:     leave empty (server root)
-
-    verify — if True, re-downloads the first 8 KB of each uploaded file and
-             compares its MD5 against the local copy to detect silent corruption.
-
-    Returns { ok: bool, uploaded: int, path: str, error: str }
-    """
-    import ssl
-    import urllib.request
-    import urllib.error
-    import base64 as _b64
-    import struct
-
-    url_base    = (webdav_config.get("url") or "").rstrip("/")
-    username    = (webdav_config.get("username") or webdav_config.get("user", "")).strip()
-    password    = _cred_webdav(webdav_config) if _CRED_STORE else (webdav_config.get("password") or webdav_config.get("pass", ""))
-    remote_path = (webdav_config.get("remote_path") or "/backups").strip("/")
-    verify_ssl  = webdav_config.get("verify_ssl", True)
-    webdav_root = (webdav_config.get("webdav_root") or "").rstrip("/")
-
-    if not url_base:
-        return {"ok": False, "error": "WebDAV URL not configured"}
-    if not username:
-        return {"ok": False, "error": "WebDAV username not configured"}
-
-    # Build Basic-auth header
-    _creds  = _b64.b64encode(f"{username}:{password}".encode()).decode()
-    _auth   = f"Basic {_creds}"
-    _ssl_ctx = ssl.create_default_context() if verify_ssl else (
-        lambda: (ssl._create_unverified_context())()
-    )
-
-    def _make_opener():
-        # Opener with Basic auth injected manually (avoids 401-redirect loop)
-        return urllib.request.build_opener()
-
-    def _req(method: str, path: str, data: bytes = None, content_type: str = "application/octet-stream") -> int:
-        """Send a WebDAV method, return HTTP status code."""
-        full = url_base + webdav_root + "/" + path.lstrip("/")
-        headers = {
-            "Authorization": _auth,
-            "Content-Type":  content_type,
-        }
-        if data is not None:
-            headers["Content-Length"] = str(len(data))
-        r = urllib.request.Request(full, data=data, headers=headers, method=method)
-        try:
-            ctx = ssl.create_default_context() if verify_ssl else ssl._create_unverified_context()
-            with urllib.request.urlopen(r, context=ctx, timeout=60) as resp:
-                return resp.status
-        except urllib.error.HTTPError as e:
-            return e.code
-
-    def _put_file(remote_file: str, local_path: Path, prog_ref: list) -> bool:
-        """PUT a single file. Returns True on success."""
-        full = url_base + webdav_root + "/" + remote_file.lstrip("/")
-        file_size = local_path.stat().st_size
-        headers = {
-            "Authorization":  _auth,
-            "Content-Type":   "application/octet-stream",
-            "Content-Length": str(file_size),
-        }
-        try:
-            ctx = ssl.create_default_context() if verify_ssl else ssl._create_unverified_context()
-            CHUNK = 256 * 1024
-            bytes_sent = [0]
-
-            class _ReadWrapper:
-                def __init__(self, fh):
-                    self._fh = fh
-                def read(self, n=-1):
-                    chunk = self._fh.read(n)
-                    if chunk and progress_cb:
-                        bytes_sent[0] += len(chunk)
-                        try:
-                            progress_cb(bytes_sent[0], file_size, local_path.name)
-                        except Exception:
-                            pass
-                    return chunk
-
-            with open(str(local_path), "rb") as fh:
-                r = urllib.request.Request(full, data=_ReadWrapper(fh), headers=headers, method="PUT")
-                with urllib.request.urlopen(r, context=ctx, timeout=300) as resp:
-                    prog_ref[0] = 1
-                    return resp.status in (200, 201, 204)
-        except urllib.error.HTTPError as e:
-            if e.code in (200, 201, 204):
-                prog_ref[0] = 1
-                return True
-            logger.warning(f"[webdav] PUT {remote_file}: HTTP {e.code}")
-            return False
-        except Exception as exc:
-            logger.warning(f"[webdav] PUT {remote_file}: {exc}")
-            return False
-
-    def _mkcol(path: str) -> bool:
-        """Create a remote collection (directory). Returns True if OK or already exists."""
-        status = _req("MKCOL", path)
-        return status in (200, 201, 405)  # 405 = already exists
-
-    # ── Try webdavclient3 first (handles edge cases better for Nextcloud) ──────
-    try:
-        from webdav3.client import Client as _WDClient
-        options = {
-            "webdav_hostname": url_base,
-            "webdav_login":    username,
-            "webdav_password": password,
-            "webdav_root":     webdav_root or "/",
-            "webdav_cert_path":  "",
-            "webdav_key_path":   "",
-        }
-        if not verify_ssl:
-            options["webdav_disable_check"] = True
-        _wdc = _WDClient(options)
-        _wdc_available = True
-    except ImportError:
-        _wdc_available = False
-
-    ld        = Path(local_dir)
-    folder    = ld.name
-    dest_root = f"{remote_path}/{folder}".lstrip("/")
-    _SKIP     = {"MANIFEST.json", "BACKUP.sha256"}
-    uploaded  = 0
-
-    try:
-        if _wdc_available:
-            # ── webdavclient3 path ──────────────────────────────────────────
-            if not _wdc.check(remote_path):
-                _wdc.mkdir(remote_path)
-            if not _wdc.check(dest_root):
-                _wdc.mkdir(dest_root)
-
-            all_files = [fp for fp in ld.rglob("*") if fp.is_file() and fp.name not in _SKIP and not is_os_junk(fp.name)]
-            total_files = len(all_files)
-            for i, fp in enumerate(all_files):
-                rel         = fp.relative_to(ld)
-                remote_file = f"{dest_root}/{str(rel).replace(os.sep, '/')}"
-                remote_dir  = str(Path(remote_file).parent).replace("\\", "/")
-                if remote_dir != dest_root and not _wdc.check(remote_dir):
-                    _wdc.mkdir(remote_dir)
-                _wdc.upload_sync(remote_path=remote_file, local_path=str(fp))
-                uploaded += 1
-                if progress_cb:
-                    try:
-                        progress_cb(i + 1, total_files, fp.name)
-                    except Exception:
-                        pass
-
-        else:
-            # ── stdlib urllib fallback ─────────────────────────────────────
-            _mkcol(remote_path)
-            _mkcol(dest_root)
-            _seen_dirs = set()
-
-            all_files = [fp for fp in ld.rglob("*") if fp.is_file() and fp.name not in _SKIP and not is_os_junk(fp.name)]
-            for fp in all_files:
-                rel        = fp.relative_to(ld)
-                parts      = rel.parts
-                # Ensure all parent dirs exist
-                for depth in range(1, len(parts)):
-                    dpath = dest_root + "/" + "/".join(parts[:depth])
-                    if dpath not in _seen_dirs:
-                        _mkcol(dpath)
-                        _seen_dirs.add(dpath)
-
-                remote_file = dest_root + "/" + "/".join(parts)
-                _prog = [0]
-                def _do_webdav_put(_rf=remote_file, _fp=fp):
-                    _p = [0]
-                    ok = _put_file(_rf, _fp, _p)
-                    if not ok:
-                        raise OSError(f"PUT failed for {_fp.name}")
-                try:
-                    _retry_with_backoff(
-                        _do_webdav_put,
-                        max_retries=max_retries,
-                        label=f"webdav:{'/'.join(parts)}",
-                    )
-                    uploaded += 1
-                except Exception:
-                    logger.warning(f"[webdav] Failed to upload {fp.name} after {max_retries} retries")
-
-    except Exception as e:
-        logger.error(f"[webdav] Upload failed: {e}")
-        return {"ok": False, "uploaded": uploaded, "path": dest_root, "error": str(e)}
-
-    ok = uploaded > 0 or len([f for f in ld.rglob("*") if f.is_file() and f.name not in _SKIP and not is_os_junk(f.name)]) == 0
-    result = {
-        "ok":       ok,
-        "uploaded": uploaded,
-        "path":     dest_root,
-        "error":    None if ok else "No files uploaded",
-    }
-
-    # ── Post-upload checksum verification ─────────────────────────────────────
-    # Re-downloads the first 8 KB of each uploaded file via HTTP GET and
-    # compares the MD5 against the local copy, catching silent corruption or
-    # truncated transfers that file-count checks would miss.
-    if verify and ok:
-        verify_warnings = []
-        # Resolve a concrete SSL context (handle the case where _ssl_ctx is a lambda)
-        _verify_ssl_ctx = _ssl_ctx if isinstance(_ssl_ctx, ssl.SSLContext) else ssl._create_unverified_context()
-        _all_verify_files = [f for f in ld.rglob("*") if f.is_file() and f.name not in _SKIP and not is_os_junk(f.name)]
-        for fp in _all_verify_files:
-            rel         = fp.relative_to(ld)
-            remote_file = dest_root + "/" + str(rel).replace(os.sep, "/")
-            full_url    = url_base + webdav_root + "/" + remote_file.lstrip("/")
-            try:
-                local_md5 = hashlib.md5()
-                with open(str(fp), "rb") as lf:
-                    local_md5.update(lf.read(8192))
-
-                req = urllib.request.Request(full_url, method="GET")
-                req.add_header("Authorization", _auth)
-                req.add_header("Range", "bytes=0-8191")
-                with urllib.request.urlopen(req, context=_verify_ssl_ctx, timeout=30) as resp:
-                    remote_chunk = resp.read(8192)
-                remote_md5 = hashlib.md5(remote_chunk)
-
-                if local_md5.hexdigest() != remote_md5.hexdigest():
-                    verify_warnings.append(f"MD5 mismatch for {rel}")
-                    logger.warning(f"[webdav] Verify: MD5 mismatch for {rel}")
-            except Exception as ve:
-                verify_warnings.append(f"Verification failed for {rel}: {ve}")
-                logger.warning(f"[webdav] Verify error for {rel}: {ve}")
-
-        if verify_warnings:
-            result["warnings"] = verify_warnings
-            logger.warning(
-                f"[webdav] Post-upload verification: {len(verify_warnings)} file(s) "
-                f"may be corrupted or missing on the remote server"
-            )
-        else:
-            logger.info(f"[webdav] Post-upload verification: all {len(_all_verify_files)} file(s) OK")
-
-    return result
-
-
-def test_webdav_connection(webdav_config: dict) -> dict:
-    """
-    Verify WebDAV credentials and connectivity by sending a PROPFIND
-    request to the configured URL.  Returns { ok, error }.
-    """
-    import ssl
-    import urllib.request
-    import urllib.error
-    import base64 as _b64
-
-    url_base   = (webdav_config.get("url") or "").rstrip("/")
-    username   = (webdav_config.get("username") or webdav_config.get("user", "")).strip()
-    password   = _cred_webdav(webdav_config) if _CRED_STORE else (webdav_config.get("password") or webdav_config.get("pass", ""))
-    verify_ssl = webdav_config.get("verify_ssl", True)
-    webdav_root= (webdav_config.get("webdav_root") or "").rstrip("/")
-
-    if not url_base:
-        return {"ok": False, "error": "WebDAV URL not configured"}
-
-    _creds = _b64.b64encode(f"{username}:{password}".encode()).decode()
-    full   = url_base + webdav_root + "/"
-    req    = urllib.request.Request(
-        full,
-        data=b'<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>',
-        headers={"Authorization": f"Basic {_creds}", "Depth": "0", "Content-Type": "application/xml"},
-        method="PROPFIND",
-    )
-    try:
-        ctx = ssl.create_default_context() if verify_ssl else ssl._create_unverified_context()
-        with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
-            if resp.status in (207, 200):
-                return {"ok": True, "error": None}
-            return {"ok": False, "error": f"HTTP {resp.status}"}
-    except urllib.error.HTTPError as e:
-        if e.code == 207:
-            return {"ok": True, "error": None}
-        return {"ok": False, "error": f"HTTP {e.code}: {e.reason}"}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
 
 
 def test_gdrive_connection(cloud_config: dict) -> dict:
@@ -1779,7 +1639,31 @@ def test_gdrive_connection(cloud_config: dict) -> dict:
     }
 
 
-# ─── DOWNLOAD FUNCTIONS (Remote Restore) ──────────────────────────────────────
+# ─── DOWNLOAD FUNCTIONS (pull a remote *source* folder to a local temp dir) ────
+
+def _unsafe_remote_name(name) -> bool:
+    """True if a file/folder name sent by a REMOTE server is not a plain name.
+
+    The name is joined onto a local folder.  A hostile or compromised server
+    could send "../../x" (escape the folder) or an absolute path / drive name
+    (os.path.join then DISCARDS the local folder), so the download would
+    overwrite files anywhere this app can write.
+    """
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        return True
+    if "\x00" in name or "/" in name:
+        return True
+    if os.sep in name or (os.altsep and os.altsep in name):
+        return True
+    if os.name == "nt" and ":" in name:        # drive letter / alternate data stream
+        return True
+    # Win32 strips trailing dots and spaces from a path component, so a name of
+    # nothing but dots/spaces ("...", ".. ") can collapse to ".." (or to an
+    # empty name) once Windows normalises the joined path.
+    if os.name == "nt" and not name.strip(" ."):
+        return True
+    return False
+
 
 def download_from_sftp(remote_dir: str, local_dest: str, sftp_config: dict,
                         progress_cb=None) -> dict:
@@ -1800,7 +1684,7 @@ def download_from_sftp(remote_dir: str, local_dest: str, sftp_config: dict,
     username   = (sftp_config.get("username") or sftp_config.get("user", "")).strip()
     password   = _cred_sftp(sftp_config) if _CRED_STORE else (sftp_config.get("password") or sftp_config.get("pass", ""))
     key_path   = (sftp_config.get("key_path") or sftp_config.get("keyfile", "")).strip()
-    key_pass   = sftp_config.get("key_passphrase") or ""
+    key_pass   = sftp_config.get("key_passphrase") or sftp_config.get("key_pass") or ""
 
     if not host:
         return {"status": "error", "downloaded": 0, "error": "SFTP host not configured"}
@@ -1815,10 +1699,12 @@ def download_from_sftp(remote_dir: str, local_dest: str, sftp_config: dict,
         _WIN_SIZE = 33 * 1024 * 1024
         _PKT_SIZE = 32 * 1024
 
-        transport = paramiko.Transport((host, port))
-        transport.default_window_size = _WIN_SIZE
-        transport.default_max_packet_size = _PKT_SIZE
-        transport.connect()
+        # Previously this path never verified the server at all.
+        transport, _hk_err = _connect_verified(
+            paramiko, host, port, sftp_config,
+            window_size=_WIN_SIZE, packet_size=_PKT_SIZE)
+        if transport is None:
+            return {"status": "error", "downloaded": 0, "error": _hk_err}
 
         if key_path and Path(key_path).exists():
             pkey = None
@@ -1828,6 +1714,11 @@ def download_from_sftp(remote_dir: str, local_dest: str, sftp_config: dict,
                     break
                 except paramiko.ssh_exception.PasswordRequiredException:
                     return {"status": "error", "downloaded": 0, "error": "Key passphrase required"}
+                except paramiko.SSHException:
+                    # Not this key type (e.g. an Ed25519 key offered to RSAKey):
+                    # try the next class, like upload_to_sftp does.  Without this
+                    # only RSA keys could ever be used for a remote source.
+                    continue
             if not pkey:
                 return {"status": "error", "downloaded": 0, "error": "Could not load private key"}
             transport.auth_publickey(username, pkey)
@@ -1837,31 +1728,57 @@ def download_from_sftp(remote_dir: str, local_dest: str, sftp_config: dict,
         sftp = paramiko.SFTPClient.from_transport(transport)
         Path(local_dest).mkdir(parents=True, exist_ok=True)
 
+        import stat as _stat
+        failures: list = []
+
         def _download_dir(remote_path, local_path):
             nonlocal downloaded
             Path(local_path).mkdir(parents=True, exist_ok=True)
             try:
-                for item in sftp.listdir_attr(remote_path):
-                    remote_item = f"{remote_path}/{item.filename}".replace("//", "/")
-                    local_item = os.path.join(local_path, item.filename)
-                    import stat
-                    if stat.S_ISDIR(item.st_mode):
-                        _download_dir(remote_item, local_item)
-                    else:
-                        try:
-                            sftp.get(remote_item, local_item)
-                            downloaded += 1
-                            if progress_cb:
-                                try:
-                                    progress_cb(downloaded, item.filename)
-                                except Exception:
-                                    pass
-                        except Exception as e:
-                            logger.warning(f"[sftp] Failed to download {remote_item}: {e}")
+                items = sftp.listdir_attr(remote_path)
             except Exception as e:
                 logger.warning(f"[sftp] Failed to list {remote_path}: {e}")
+                failures.append(f"{remote_path}: {e}")
+                return
+            for item in items:
+                if _unsafe_remote_name(item.filename):
+                    logger.warning(f"[sftp] Refusing unsafe remote name {item.filename!r} in {remote_path}")
+                    failures.append(f"{remote_path}: unsafe file name {item.filename!r}")
+                    continue
+                remote_item = f"{remote_path}/{item.filename}".replace("//", "/")
+                local_item = os.path.join(local_path, item.filename)
+                mode = item.st_mode
+                if mode is not None and _stat.S_ISDIR(mode):
+                    _download_dir(remote_item, local_item)
+                elif mode is not None and _stat.S_ISLNK(mode):
+                    # The local scan skips symlinks too; a dangling one must
+                    # not make every backup of this source fail.
+                    logger.info(f"[sftp] Skipping symlink {remote_item}")
+                else:
+                    try:
+                        sftp.get(remote_item, local_item)
+                        downloaded += 1
+                        if progress_cb:
+                            try:
+                                progress_cb(downloaded, item.filename)
+                            except Exception:
+                                pass
+                    except Exception as e:
+                        logger.warning(f"[sftp] Failed to download {remote_item}: {e}")
+                        failures.append(f"{remote_item}: {e}")
+                        try:        # never leave a truncated file to be backed up
+                            os.remove(local_item)
+                        except OSError:
+                            pass
 
         _download_dir(remote_dir, local_dest)
+        if failures:
+            # The backup compares this folder with the previous snapshot, so a
+            # file that failed to download would look DELETED at the source (and
+            # be removed from a sync destination).  Fail the run instead.
+            return {"status": "error", "downloaded": downloaded,
+                    "error": f"{len(failures)} remote item(s) could not be downloaded, "
+                             f"e.g. {failures[0]}"}
         return {"status": "ok", "downloaded": downloaded, "error": None}
 
     except paramiko.AuthenticationException as e:
@@ -1869,10 +1786,16 @@ def download_from_sftp(remote_dir: str, local_dest: str, sftp_config: dict,
     except Exception as e:
         return {"status": "error", "downloaded": 0, "error": f"SFTP error: {e}"}
     finally:
-        if sftp:
-            sftp.close()
-        if transport:
-            transport.close()
+        try:
+            if sftp:
+                sftp.close()
+        except Exception:
+            pass        # must not skip transport.close() below
+        try:
+            if transport:
+                transport.close()
+        except Exception:
+            pass
 
 
 def download_from_ftp(remote_dir: str, local_dest: str, ftp_config: dict,
@@ -1912,35 +1835,70 @@ def download_from_ftp(remote_dir: str, local_dest: str, ftp_config: dict,
 
         Path(local_dest).mkdir(parents=True, exist_ok=True)
 
+        failures: list = []
+
         def _download_dir(remote_path, local_path):
             nonlocal downloaded
             Path(local_path).mkdir(parents=True, exist_ok=True)
             try:
                 ftp.cwd(remote_path)
-                items = ftp.mlsd()
-                for name, facts in items:
-                    if name in (".", ".."):
-                        continue
-                    remote_item = f"{remote_path}/{name}".replace("//", "/")
-                    local_item = os.path.join(local_path, name)
-                    if facts.get("type") == "dir":
-                        _download_dir(remote_item, local_item)
-                    else:
-                        try:
-                            with open(local_item, "wb") as local_fh:
-                                ftp.retrbinary(f"RETR {name}", local_fh.write)
-                            downloaded += 1
-                            if progress_cb:
-                                try:
-                                    progress_cb(downloaded, name)
-                                except Exception:
-                                    pass
-                        except Exception as e:
-                            logger.warning(f"[ftp] Failed to download {name}: {e}")
+                here = ftp.pwd()
+                items = list(ftp.mlsd())
             except Exception as e:
                 logger.warning(f"[ftp] Failed to list {remote_path}: {e}")
+                failures.append(f"{remote_path}: {e}")
+                return
+            for name, facts in items:
+                if name in (".", ".."):
+                    continue
+                if _unsafe_remote_name(name):
+                    logger.warning(f"[ftp] Refusing unsafe remote name {name!r} in {remote_path}")
+                    failures.append(f"{remote_path}: unsafe file name {name!r}")
+                    continue
+                # Build the child path from the ABSOLUTE cwd: a relative
+                # remote_dir would be re-resolved against the already
+                # changed directory when recursing ("a/b" -> "a/a/b").
+                remote_item = f"{here}/{name}".replace("//", "/")
+                local_item = os.path.join(local_path, name)
+                ftype = (facts.get("type") or "").lower()
+                if ftype in ("cdir", "pdir"):
+                    continue
+                if ftype == "dir":
+                    _download_dir(remote_item, local_item)
+                    # The recursion left the session in the sub-folder; the
+                    # RETR below is relative to the CURRENT directory, so
+                    # files listed after a folder were fetched from the wrong
+                    # place (wrong contents or a failed download).
+                    try:
+                        ftp.cwd(here)
+                    except Exception as e:
+                        failures.append(f"{remote_path}: {e}")
+                        return
+                elif ftype not in ("file", ""):
+                    logger.info(f"[ftp] Skipping {ftype} entry {remote_item}")
+                else:
+                    try:
+                        with open(local_item, "wb") as local_fh:
+                            ftp.retrbinary(f"RETR {name}", local_fh.write)
+                        downloaded += 1
+                        if progress_cb:
+                            try:
+                                progress_cb(downloaded, name)
+                            except Exception:
+                                pass
+                    except Exception as e:
+                        logger.warning(f"[ftp] Failed to download {name}: {e}")
+                        failures.append(f"{remote_item}: {e}")
+                        try:        # never leave a truncated file to be backed up
+                            os.remove(local_item)
+                        except OSError:
+                            pass
 
         _download_dir(remote_dir, local_dest)
+        if failures:
+            return {"status": "error", "downloaded": downloaded,
+                    "error": f"{len(failures)} remote item(s) could not be downloaded, "
+                             f"e.g. {failures[0]}"}
         return {"status": "ok", "downloaded": downloaded, "error": None}
 
     except Exception as e:
@@ -1949,8 +1907,11 @@ def download_from_ftp(remote_dir: str, local_dest: str, ftp_config: dict,
         if ftp:
             try:
                 ftp.quit()
-            except:
-                ftp.close()
+            except Exception:
+                try:
+                    ftp.close()
+                except Exception:
+                    pass
 
 
 def _unc_already_accessible(unc_path: str) -> bool:
@@ -1966,291 +1927,3 @@ def _unc_already_accessible(unc_path: str) -> bool:
     except Exception:
         return False
 
-
-
-def download_from_rclone(remote_dir: str, local_dest: str, rclone_config: dict, progress_cb=None) -> dict:
-    """
-    Download a backup folder from an rclone remote to local_dest.
-    remote_dir is the path on the remote, e.g. "/backups/20240101_120000"
-    Returns { status: "ok"|"error", downloaded: int, error: str|None }
-    """
-    remote_name = (rclone_config.get("remote") or rclone_config.get("remote_name", "")).strip()
-    remote_path = (rclone_config.get("path") or rclone_config.get("remote_path", "/backups")).strip()
-    if not remote_name:
-        return {"status": "error", "downloaded": 0, "error": "Rclone remote name not configured"}
-
-    try:
-        check = subprocess.run(["rclone", "version"], capture_output=True, text=True, timeout=15, **_NO_WINDOW)
-        if check.returncode != 0:
-            return {"status": "error", "downloaded": 0, "error": "rclone not installed or not available in PATH"}
-    except FileNotFoundError:
-        return {"status": "error", "downloaded": 0, "error": "rclone not installed or not available in PATH"}
-    except Exception as e:
-        return {"status": "error", "downloaded": 0, "error": f"Failed to run rclone: {e}"}
-
-    # remote_dir is like "/backups/20240101_120000", so source is remote_name:remote_path/remote_dir
-    # But remote_path might be "/backups", and remote_dir "/backups/20240101_120000", so need to combine properly
-    source = f"{remote_name}:{remote_dir.lstrip('/')}"
-    cmd = ["rclone", "copy", source, str(Path(local_dest)), "--progress"]
-    if os.name == "nt":
-        cmd[3] = str(Path(local_dest))
-
-    stderr_lines = []
-    try:
-        proc = subprocess.Popen(cmd, stderr=subprocess.PIPE, text=True, bufsize=1, **_NO_WINDOW)
-    except FileNotFoundError:
-        return {"status": "error", "downloaded": 0, "error": "rclone not installed or not available in PATH"}
-    except Exception as e:
-        return {"status": "error", "downloaded": 0, "error": str(e)}
-
-    try:
-        if proc.stderr:
-            for line in proc.stderr:
-                stderr_lines.append(line.rstrip("\n"))
-                if progress_cb:
-                    try:
-                        progress_cb(line.rstrip("\n"))
-                    except Exception:
-                        pass
-        proc.wait(timeout=3600)
-    except Exception as e:
-        proc.kill()
-        return {"status": "error", "downloaded": 0, "error": f"rclone failed: {e}"}
-
-    if proc.returncode != 0:
-        return {"status": "error", "downloaded": 0, "error": "rclone copy failed: " + "\n".join(stderr_lines[-10:])}
-
-    # rclone doesn't report exact file count, so return success with 0 (meaning unknown)
-    return {"status": "ok", "downloaded": 0, "error": None}
-
-
-def download_from_webdav(remote_dir: str, local_dest: str, webdav_config: dict,
-                          progress_cb=None) -> dict:
-    """
-    Download a backup folder recursively from WebDAV to local_dest.
-    Returns { status: "ok"|"error", downloaded: int, error: str|None }
-
-    progress_cb(downloaded: int, filename: str) — called after each file is saved.
-    """
-    import ssl
-    import urllib.request
-    import urllib.error
-    import base64 as _b64
-    import xml.etree.ElementTree as ET
-
-    url_base    = (webdav_config.get("url") or "").rstrip("/")
-    username    = (webdav_config.get("username") or webdav_config.get("user", "")).strip()
-    password    = _cred_webdav(webdav_config) if _CRED_STORE else (webdav_config.get("password") or webdav_config.get("pass", ""))
-    remote_path = (webdav_config.get("remote_path") or "/backups").strip("/")
-    verify_ssl  = webdav_config.get("verify_ssl", True)
-    webdav_root = (webdav_config.get("webdav_root") or "").rstrip("/")
-
-    if not url_base:
-        return {"status": "error", "downloaded": 0, "error": "WebDAV URL not configured"}
-    if not username:
-        return {"status": "error", "downloaded": 0, "error": "WebDAV username not configured"}
-
-    _creds = _b64.b64encode(f"{username}:{password}".encode()).decode()
-    _auth = f"Basic {_creds}"
-    downloaded = 0
-
-    try:
-        Path(local_dest).mkdir(parents=True, exist_ok=True)
-
-        def _propfind(path):
-            """Send PROPFIND, return list of resources."""
-            full = url_base + webdav_root + "/" + path.lstrip("/")
-            req = urllib.request.Request(
-                full,
-                data=b'<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:displayname/><D:resourcetype/></D:prop></D:propfind>',
-                headers={"Authorization": _auth, "Depth": "1", "Content-Type": "application/xml"},
-                method="PROPFIND",
-            )
-            try:
-                ctx = ssl.create_default_context() if verify_ssl else ssl._create_unverified_context()
-                with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
-                    xml_text = resp.read().decode("utf-8", errors="ignore")
-                    root = ET.fromstring(xml_text)
-                    ns = {"d": "DAV:"}
-                    items = []
-                    for response in root.findall("d:response", ns):
-                        href = response.findtext("d:href", "", ns)
-                        is_dir = response.find("d:propstat/d:prop/d:resourcetype/d:collection", ns) is not None
-                        items.append({"href": href, "is_dir": is_dir})
-                    return items
-            except Exception as e:
-                logger.warning(f"[webdav] PROPFIND {path} failed: {e}")
-                return []
-
-        def _get_file(remote_file, local_file):
-            """GET a single file."""
-            full = url_base + webdav_root + "/" + remote_file.lstrip("/")
-            req = urllib.request.Request(full, headers={"Authorization": _auth}, method="GET")
-            try:
-                ctx = ssl.create_default_context() if verify_ssl else ssl._create_unverified_context()
-                with urllib.request.urlopen(req, context=ctx, timeout=60) as resp:
-                    with open(local_file, "wb") as local_fh:
-                        local_fh.write(resp.read())
-                return True
-            except Exception as e:
-                logger.warning(f"[webdav] GET {remote_file}: {e}")
-                return False
-
-        def _download_dir(remote_path_rel, local_path_rel):
-            nonlocal downloaded
-            local_full = os.path.join(local_dest, local_path_rel)
-            Path(local_full).mkdir(parents=True, exist_ok=True)
-            items = _propfind(remote_path_rel)
-            for item in items:
-                href = item["href"].rstrip("/")
-                name = href.split("/")[-1]
-                if not name:
-                    continue
-                remote_sub = f"{remote_path_rel}/{name}".lstrip("/")
-                local_sub = os.path.join(local_path_rel, name) if local_path_rel else name
-                if item["is_dir"]:
-                    _download_dir(remote_sub, local_sub)
-                else:
-                    local_file_full = os.path.join(local_dest, local_sub)
-                    if _get_file(remote_sub, local_file_full):
-                        downloaded += 1
-                        if progress_cb:
-                            try:
-                                progress_cb(downloaded, name)
-                            except Exception:
-                                pass
-
-        _download_dir(remote_path, "")
-        return {"status": "ok", "downloaded": downloaded, "error": None}
-
-    except Exception as e:
-        return {"status": "error", "downloaded": 0, "error": f"WebDAV error: {e}"}
-
-
-def download_from_https(remote_dir: str, local_dest: str, https_config: dict,
-                         progress_cb=None) -> dict:
-    """
-    Download a backup folder from an HTTPS API endpoint via GET requests.
-    
-    The server is expected to provide a manifest listing files at:
-        GET {api_url}/manifest
-    And individual files at:
-        GET {api_url}/files/{filename}
-    
-    Both endpoints use Bearer token authentication.
-    
-    https_config: { url, token, headers(dict), verify_ssl(=true) }
-    
-    Returns { status: "ok"|"error", downloaded: int, error: str|None }
-
-    progress_cb(downloaded: int, filename: str) — called after each file is saved.
-    """
-    import ssl
-    import json as _json
-    
-    url        = https_config.get("url", "").strip()
-    token      = https_config.get("token", "").strip()
-    extra_hdrs = https_config.get("headers", {}) or {}
-    verify_ssl = bool(https_config.get("verify_ssl", True))
-    
-    if not url:
-        return {"status": "error", "downloaded": 0, "error": "HTTPS download URL not configured"}
-    
-    # Remove trailing slash for consistency
-    url = url.rstrip("/")
-    
-    ssl_ctx = ssl.create_default_context()
-    if not verify_ssl:
-        ssl_ctx.check_hostname = False
-        ssl_ctx.verify_mode    = ssl.CERT_NONE
-    
-    downloaded = 0
-    errors     = []
-    
-    try:
-        Path(local_dest).mkdir(parents=True, exist_ok=True)
-        
-        # Prepare headers
-        hdrs = {"Accept": "application/json"}
-        if token:
-            hdrs["Authorization"] = f"Bearer {token}"
-        hdrs.update(extra_hdrs)
-        
-        # Fetch manifest to get list of files
-        try:
-            # Pass the backup folder name so the server knows which snapshot
-            # to list.  remote_dir is the backup folder name (e.g.
-            # "mywatch_20260504_120000") — URL-encode it for safety.
-            import urllib.parse as _uparse
-            _bdir_q = _uparse.urlencode({"backup_dir": remote_dir})
-            manifest_url = f"{url}/manifest?{_bdir_q}"
-            req = urllib.request.Request(manifest_url, headers=hdrs)
-            with urllib.request.urlopen(req, context=ssl_ctx, timeout=30) as resp:
-                manifest_data = _json.loads(resp.read().decode('utf-8'))
-            
-            # Manifest should be a dict with "files" list
-            # Each file entry should have "path" and optionally "size"
-            files_to_download = manifest_data.get("files", [])
-            if not isinstance(files_to_download, list):
-                files_to_download = []
-                
-        except Exception as e:
-            logger.warning(f"[https] Failed to fetch manifest: {e}")
-            return {"status": "error", "downloaded": 0, "error": f"Failed to fetch manifest: {e}"}
-        
-        # Download each file
-        for file_entry in files_to_download:
-            if isinstance(file_entry, str):
-                file_path = file_entry
-            else:
-                file_path = file_entry.get("path", "")
-            
-            if not file_path:
-                continue
-            
-            local_file = os.path.join(local_dest, file_path.replace("/", os.sep))
-            os.makedirs(os.path.dirname(local_file), exist_ok=True)
-            
-            try:
-                # Prepare file download request.
-                # The server stores files under /files/<backup_dir>/<rel_path>.
-                _rel_fwd = file_path.replace(os.sep, "/")
-                file_url = f"{url}/files/{remote_dir}/{_rel_fwd}"
-                req = urllib.request.Request(file_url, headers=hdrs)
-                
-                # Download with streaming (16 MB chunks)
-                _CHUNK = 16 * 1024 * 1024
-                with urllib.request.urlopen(req, context=ssl_ctx, timeout=120) as resp:
-                    with open(local_file, "wb") as f_out:
-                        while True:
-                            chunk = resp.read(_CHUNK)
-                            if not chunk:
-                                break
-                            f_out.write(chunk)
-                
-                downloaded += 1
-                if progress_cb:
-                    try:
-                        progress_cb(downloaded, file_path)
-                    except Exception:
-                        pass
-                logger.debug(f"[https] Downloaded {file_path}")
-                
-            except Exception as e:
-                error_msg = f"{file_path}: {e}"
-                errors.append(error_msg)
-                logger.warning(f"[https] Failed to download {error_msg}")
-        
-        if errors:
-            logger.warning(f"[https] {len(errors)} file(s) failed to download: {errors[:5]}")
-        
-        ok = downloaded > 0 or (downloaded == 0 and not files_to_download)
-        logger.info(f"[https] Downloaded {downloaded} file(s) from {url}")
-        return {
-            "status":     "ok" if ok else "error",
-            "downloaded": downloaded,
-            "error":      None if ok else (errors[0] if errors else "No files downloaded"),
-        }
-    
-    except Exception as e:
-        return {"status": "error", "downloaded": 0, "error": f"HTTPS error: {e}"}

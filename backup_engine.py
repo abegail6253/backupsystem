@@ -9,6 +9,9 @@ import hashlib
 import json
 import time
 import threading
+import queue
+import collections
+import concurrent.futures
 import difflib
 import fnmatch
 import subprocess
@@ -21,6 +24,7 @@ _WIN_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple, Union
+from i18n import tr
 
 # Optional encryption support
 try:
@@ -52,7 +56,8 @@ except ImportError:
 
 try:
     from notification_utils import (
-        send_email_notification, send_webhook_notification, build_backup_email
+        send_email_notification, send_webhook_notification, build_backup_email,
+        outcome_of as _outcome_of, should_notify as _should_notify,
     )
     NOTIFICATIONS_AVAILABLE = True
 except ImportError:
@@ -94,6 +99,242 @@ def _unc_host(path: str) -> str:
         return ""
     parts = p.lstrip("\\").split("\\")
     return parts[0].lower() if parts else ""
+
+
+class _CaseFoldDict(dict):
+    """dict keyed by relative path that compares keys case-insensitively.
+
+    Windows file systems ignore case; the per-file stat() lookups this replaces
+    did too, so a destination listing must not turn "Report.xlsx" vs
+    "report.xlsx" into a "missing" file that is copied again.
+    """
+
+    @staticmethod
+    def _k(key):
+        return key.lower() if isinstance(key, str) else key
+
+    def __setitem__(self, key, value):
+        super().__setitem__(self._k(key), value)
+
+    def __getitem__(self, key):
+        return super().__getitem__(self._k(key))
+
+    def __contains__(self, key):
+        return super().__contains__(self._k(key))
+
+    def get(self, key, default=None):
+        return super().get(self._k(key), default)
+
+
+# ── Parallel folder listing for network (UNC) trees ───────────────────────────
+# Listing a share over SMB is bound by LATENCY, not bandwidth: one request per
+# folder, sent one after the other.  On a 58 000-file / 5 000-folder share that
+# is minutes of pure waiting for the source scan and again for the destination
+# listing.  Several folders are therefore listed at the same time.  Only the
+# os.scandir() call itself runs on the helper threads; every decision about the
+# entries (exclusions, symlinks, stats, callbacks, counters) is still made one
+# entry at a time on the calling thread, so the callers need no locking.
+NET_LIST_WORKERS = 8          # folders listed at the same time on a UNC path
+_NET_LIST_LOOKAHEAD = 8       # queued listings per worker (bounds memory)
+SCAN_HEARTBEAT_SEC = 30       # a long scan / listing logs "still scanning" this often
+NET_LIST_STALL_SEC = 900       # one folder listing this long without ANY answer = dead SMB link
+
+
+class ScanStalledError(RuntimeError):
+    """A network folder listing never answered (dead SMB connection).
+
+    Deliberately NOT an OSError: _walk_tree treats an OSError as "unreadable
+    folder" and carries on, which for a source scan would make the files below
+    it look deleted.  A stalled link must fail the run instead (the backup then
+    reports the error and auto-retry can try again) - before this, such a run
+    sat on "Scanning" / "Checking destination" for days.
+    """
+
+
+def _is_unc_path(path) -> bool:
+    """True for a network path: a UNC path (also the extended UNC form) or //server/share."""
+    s = str(path).replace("/", "\\")
+    if s.startswith("\\\\?\\UNC\\"):
+        return True
+    return s.startswith("\\\\") and not s.startswith("\\\\?\\")
+
+
+def _list_workers(path) -> int:
+    """How many folders may be listed at the same time below *path*."""
+    return max(1, int(NET_LIST_WORKERS)) if _is_unc_path(path) else 1
+
+
+class _DirLister:
+    """Small pool of DAEMON threads that run os.scandir() ahead of the walk.
+
+    Daemon on purpose: a listing stuck on a dead SMB connection must never keep
+    the process from exiting (concurrent.futures.ThreadPoolExecutor threads are
+    joined at interpreter exit).
+    """
+
+    def __init__(self, workers: int):
+        self._q: "queue.Queue" = queue.Queue()
+        self._n = workers
+        for i in range(workers):
+            threading.Thread(target=self._run, name=f"dir-lister-{i}",
+                             daemon=True).start()
+
+    def _run(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            path, fut = item
+            if not fut.set_running_or_notify_cancel():
+                continue
+            try:
+                with os.scandir(path) as it:
+                    fut.set_result(list(it))
+            except BaseException as e:          # delivered to the walker
+                fut.set_exception(e)
+
+    def submit(self, path: str) -> "concurrent.futures.Future":
+        fut: "concurrent.futures.Future" = concurrent.futures.Future()
+        self._q.put((path, fut))
+        return fut
+
+    def close(self) -> None:
+        """Drop listings that have not started and let the threads end."""
+        try:
+            while True:
+                item = self._q.get_nowait()
+                if item is not None:
+                    item[1].cancel()
+        except queue.Empty:
+            pass
+        for _ in range(self._n):
+            self._q.put(None)
+
+
+def _walk_tree(root, handle, cancel_event=None, workers: int = 1) -> None:
+    """Visit every folder below *root*, listing up to *workers* of them at once.
+
+    ``handle(dir_path, rel_prefix, entries)`` is called on THIS thread, one
+    folder at a time, with the os.DirEntry list of that folder (``None`` when it
+    could not be listed).  It returns the sub-folders to visit next as
+    ``(path, rel_prefix)`` pairs.  Folders are visited breadth-first.
+    Cancel is honoured even while a listing is stuck (waits are 1 s slices).
+    """
+    lister = _DirLister(workers) if workers > 1 else None
+    limit = workers * _NET_LIST_LOOKAHEAD if lister else 1
+    todo = collections.deque([(str(root), "")])
+    inflight: "collections.deque" = collections.deque()
+    try:
+        while todo or inflight:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Backup cancelled by user")
+            while todo and len(inflight) < limit:
+                p, pre = todo.popleft()
+                inflight.append((p, pre, lister.submit(p) if lister else None))
+            p, pre, fut = inflight.popleft()
+            entries = None
+            try:
+                if fut is not None:
+                    # done()/wait() instead of result(timeout=): a TimeoutError
+                    # raised by the listing itself (ETIMEDOUT is an OSError)
+                    # must not be mistaken for "still waiting".
+                    _wait_t0 = time.monotonic()
+                    while not fut.done():
+                        concurrent.futures.wait([fut], timeout=1.0)
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError("Backup cancelled by user")
+                        if (NET_LIST_STALL_SEC > 0
+                                and time.monotonic() - _wait_t0 > NET_LIST_STALL_SEC):
+                            logger.error(
+                                f"[walk] listing of {p!r} has not answered for "
+                                f"{NET_LIST_STALL_SEC}s - giving up (SMB connection lost?)")
+                            raise ScanStalledError(tr(
+                                "Listing '{path}' did not answer for {minutes} minutes - "
+                                "the network connection to the share seems to be lost.",
+                                path=p, minutes=NET_LIST_STALL_SEC // 60))
+                    entries = fut.result()
+                else:
+                    with os.scandir(p) as it:
+                        entries = list(it)
+            except InterruptedError:
+                # InterruptedError IS an OSError: without this clause the
+                # "unreadable folder" handler below swallowed a Cancel that
+                # arrived while the LAST listing was awaited.  The loop then
+                # ended normally and the half-finished tree was returned as a
+                # complete scan (= every unseen file looks deleted).
+                raise
+            except OSError:
+                entries = None            # unreadable / vanished folder
+            todo.extend(handle(p, pre, entries) or ())
+    finally:
+        if lister is not None:
+            lister.close()
+
+
+def _index_dest_tree(root, cancel_event=None, with_mtime: bool = False,
+                     label: str = "destination", progress=None) -> dict:
+    """Index every file below *root* as {relative_path: size} (or (size, mtime)).
+
+    FIX (backup sits on "Backing up..." for a very long time before the first
+    byte is copied): the sync-mode destination checks used one stat() PER
+    SOURCE FILE (same-host shares) or rglob + is_file() + stat() per file (other
+    shares).  Over a 100 Mbps SMB link that is one network round trip per file
+    - 90 000+ of them - with no progress and no way to see what is happening.
+    os.scandir() returns size and mtime with the directory listing, so this
+    costs ONE request per folder, honours Cancel, and logs a heartbeat.
+
+    *progress*, if given, is called as ``progress(files_so_far, folders_so_far)``
+    about once a second.  FIX: this walk of the DESTINATION (56 000+ files on a
+    NAS / USB disk) runs right after the source scan and reported nothing, so
+    the UI stayed on its last "Scanning 58657 files" line, which looked like a
+    frozen scan for hours while the destination was being listed.
+    """
+    index = _CaseFoldDict() if os.name == "nt" else {}
+    t0 = time.time()
+    state = {"last_log": t0, "last_ui": 0.0, "n_dirs": 0}
+
+    def _handle(d, prefix, entries):
+        if entries is None:
+            return ()                     # unreadable / vanished folder: treat as empty
+        state["n_dirs"] += 1
+        subdirs = []
+        for e in entries:
+            try:
+                if e.is_symlink():
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    if not prefix and e.name == ".backupsys_meta":
+                        continue          # our own history stubs, not user data
+                    subdirs.append((e.path, prefix + e.name + os.sep))
+                elif e.is_file(follow_symlinks=False):
+                    st = e.stat(follow_symlinks=False)
+                    index[prefix + e.name] = (
+                        (st.st_size, st.st_mtime) if with_mtime else st.st_size)
+            except OSError:
+                continue
+        now = time.time()
+        if progress is not None and now - state["last_ui"] >= 1.0:
+            state["last_ui"] = now
+            try:
+                progress(len(index), state["n_dirs"])
+            except InterruptedError:
+                raise
+            except Exception:
+                pass
+        if now - state["last_log"] >= SCAN_HEARTBEAT_SEC:
+            state["last_log"] = now
+            logger.info(
+                f"[sync] {label}: still indexing - {len(index)} file(s) in "
+                f"{state['n_dirs']} folder(s) after {now - t0:.0f}s")
+        return subdirs
+
+    # Network destination (NAS / USB disk behind SMB): list several folders at once.
+    _walk_tree(str(root), _handle, cancel_event, workers=_list_workers(root))
+    n_dirs = state["n_dirs"]
+    logger.info(
+        f"[sync] {label}: indexed {len(index)} file(s) in {n_dirs} folder(s) "
+        f"in {time.time() - t0:.1f}s")
+    return index
 
 
 def _server_side_copy(src: str, dst: str, progress_cb=None) -> bool:
@@ -184,16 +425,16 @@ def _server_side_copy(src: str, dst: str, progress_cb=None) -> bool:
         import win32file
         COPY_FILE_NO_BUFFERING = 0x00001000
 
-        _routine = None
-        if progress_cb is not None:
-            def _routine(total_size, total_transferred, stream_size,
-                         stream_transferred, stream_num, reason,
-                         h_src, h_dst, data):
-                try:
-                    progress_cb(int(total_transferred), int(total_size))
-                except Exception:
-                    pass
-                return 0  # PROGRESS_CONTINUE
+        def _progress_routine(total_size, total_transferred, stream_size,
+                              stream_transferred, stream_num, reason,
+                              h_src, h_dst, data):
+            try:
+                progress_cb(int(total_transferred), int(total_size))
+            except Exception:
+                pass
+            return 0  # PROGRESS_CONTINUE
+
+        _routine = _progress_routine if progress_cb is not None else None
 
         win32file.CopyFileEx(src, dst, _routine, None, False, COPY_FILE_NO_BUFFERING)
         return True
@@ -400,6 +641,56 @@ def _robocopy_file(
         return False
 
 
+# Windows limits a command line to 32,767 characters.  A folder with thousands of
+# changed files used to be passed to ONE robocopy call, which either failed to
+# start (command too long) or sent the whole folder to the slow Python fallback.
+# File names are therefore split over several calls of at most this many
+# characters / names each.
+_RC_MAX_CMD_CHARS = 8000
+_RC_MAX_FILES_PER_CALL = 500
+# After this many robocopy calls in a row fail, stop trying robocopy for the
+# rest of the run (the share is probably gone) and let the caller's fallback
+# copy the remainder instead of burning R:2 /W:3 retries on every chunk.
+_RC_MAX_CONSECUTIVE_FAILURES = 5
+# robocopy /J (unbuffered I/O) is meant for very large files.  When source and
+# destination are shares on the SAME server, buffered CopyFileEx lets Windows
+# hand the copy to the server (SMB copy offload) so the data does not have to
+# travel through this PC's 100 Mbps link twice; /J is thought to prevent that.
+# Set to True to restore /J for same-host copies.
+_RC_UNBUFFERED_SAME_HOST = False
+# Log a warning when a robocopy call prints nothing for this long (seconds).
+_RC_STALL_WARN_S = 600
+
+
+def _parse_rc_size(text: str) -> int:
+    """Bytes from robocopy's size column: "1234", "1,234" or "1.5 g" (no /BYTES)."""
+    import re
+    t = (text or "").strip().replace(",", "")
+    if not t:
+        return 0
+    if t.isdigit():
+        return int(t)
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([kmgt])", t, re.IGNORECASE)
+    if not m:
+        return 0
+    return int(float(m.group(1)) * 1024 ** ("kmgt".index(m.group(2).lower()) + 1))
+
+
+def _split_rc_items(items: list):
+    """Yield lists of (filename, entry) whose names fit one robocopy command line."""
+    chunk, chars = [], 0
+    for item in items:
+        cost = len(item[0]) + 3          # separator + possible quotes
+        if chunk and (chars + cost > _RC_MAX_CMD_CHARS
+                      or len(chunk) >= _RC_MAX_FILES_PER_CALL):
+            yield chunk
+            chunk, chars = [], 0
+        chunk.append(item)
+        chars += cost
+    if chunk:
+        yield chunk
+
+
 def _robocopy_dir(
     src: str,
     dst: str,
@@ -409,6 +700,8 @@ def _robocopy_dir(
     total_bytes: int = 0,
     files_to_copy: list = None,
     size_hints: list = None,
+    failed_entries: list = None,
+    unbuffered: bool = True,
 ) -> tuple:
     """Copy an entire directory tree using robocopy.
 
@@ -430,6 +723,12 @@ def _robocopy_dir(
     Returns (success: bool, files_copied: int, bytes_copied: int).
     files_copied/bytes_copied reflect what robocopy actually processed,
     which may exceed the pre-computed total when the scan was incomplete.
+
+    Incremental mode keeps going when one folder (or one slice of a long file
+    list) fails: the entries that could not be copied are appended to
+    *failed_entries* (if given) and success is False, but every other folder is
+    still copied.  The caller then only has to redo the failed entries by
+    another method instead of redoing the whole run the slow way.
     """
     if os.name != "nt":
         return False, 0, 0
@@ -454,17 +753,34 @@ def _robocopy_dir(
         _bn = _k.split("\\")[-1]
         _basename_map[_bn] = _basename_map.get(_bn, 0) + _sz
 
+    # Per-folder size index, built ONCE.  _read_stdout used to rebuild it from
+    # the whole hint list for every robocopy call (O(files) per call).
+    _hint_by_dir: dict = {}
+    _all_hint_sizes: list = []
+    for e in (files_to_copy or size_hints or []):
+        _rel = e["path"].replace("/", "\\")
+        _pp = Path(_rel)
+        _hint_by_dir.setdefault(str(_pp.parent), []).append((_pp.name, e.get("size", 0)))
+        _all_hint_sizes.append(e.get("size", 0))
+
+    # State of the destination-size progress poll.  Shared by every robocopy
+    # call of this _robocopy_dir run, so a "disable" decision sticks (it used to
+    # be reset for every call, i.e. once per folder).  The poll is only switched
+    # on for the one-shot full-tree copy into an EMPTY destination - see below.
+    _poll_state = {"enabled": False, "last": time.time(), "gap": 2.0, "bytes": 0}
+
     # Shared counters — accumulated across all _run_robocopy calls so the
     # caller gets the true count even when total_files/total_bytes were 0
     # (e.g. scan timed out or returned an incomplete snapshot).
     _rc_files = [0]
     _rc_bytes = [0]
 
-    def _run_robocopy(cmd: list, dir_prefix: str = "") -> bool:
+    def _run_robocopy(cmd: list, dir_prefix: str = "", names=None) -> bool:
         """Run a robocopy command, parse stdout for real-time progress.
 
         dir_prefix: relative subdir prefix for incremental multi-dir runs,
                     used to look up sizes in _size_map.
+        names:      set of file names passed on this command line (size queue).
         """
         try:
             proc = subprocess.Popen(
@@ -478,7 +794,12 @@ def _robocopy_dir(
                 bufsize=1,          # line-buffered
             )
         except FileNotFoundError:
+            raise                       # robocopy itself is missing: caller gives up on it
+        except OSError as _spawn_err:   # e.g. command line too long
+            logger.warning(f"[robocopy] could not start robocopy: {_spawn_err}")
             return False
+
+        _last_output = [time.time()]      # last time robocopy printed anything
 
         def _read_stdout():
             """Read robocopy stdout lines and update progress counters.
@@ -508,27 +829,56 @@ def _robocopy_dir(
             _cur_credited  = [0]   # bytes already emitted via % lines this file
             _cur_fname     = [""]  # best-known filename (for progress label)
             _in_pct_block  = [False]
+            # robocopy prints the file name line BEFORE its percentage lines
+            # (name-first) in a log / pipe; an older assumption here was the
+            # opposite (percentages first).  Both orders must give the same byte
+            # total.  In name-first order the file stays "open" until the next
+            # name line (or the end of output) so its % lines credit THAT file
+            # and the remainder is credited once when it is finished.  Crediting
+            # the full size on the name line AND again from the % lines counted
+            # every byte twice (a 30 GB backup reported 60 GB).
+            _open_file     = [False]
+            _open_name     = [""]
+            _open_pct_max  = [0.0]
 
             # Size queue: ordered list of expected file sizes so percentage
             # lines can be attributed before the filename is printed.
             # For incremental runs we know the exact order; for full-backup
             # it is approximate but still far better than zero.
-            _hint_source = files_to_copy or size_hints or []
-            if dir_prefix and dir_prefix != ".":
-                _q = [
-                    e.get("size", 0)
-                    for e in _hint_source
-                    if str(Path(e["path"].replace("/", "\\")).parent) == dir_prefix
-                ]
+            if dir_prefix:
+                _size_queue = [sz for (nm, sz) in _hint_by_dir.get(dir_prefix, [])
+                               if names is None or nm in names]
             else:
-                _q = [e.get("size", 0) for e in _hint_source]
-            _size_queue = list(_q)
+                _size_queue = list(_all_hint_sizes)
 
             def _start_next_file():
                 _cur_size[0]    = _size_queue.pop(0) if _size_queue else 0
                 _cur_credited[0] = 0
 
+            def _emit_progress(name):
+                if progress_cb is None:
+                    return
+                try:
+                    progress_cb(_rc_files[0], total_files or 1, name,
+                                _rc_bytes[0], total_bytes)
+                except Exception:
+                    pass
+
+            def _finish_open_file():
+                """Close the file opened by a name-first line: credit what the
+                % lines did not, count it once, report progress."""
+                if not _open_file[0]:
+                    return
+                _open_file[0] = False
+                remaining = _cur_size[0] - _cur_credited[0]
+                if remaining > 0:
+                    _rc_bytes[0] += remaining
+                _cur_credited[0] = 0
+                _rc_files[0] += 1
+                _emit_progress(_open_name[0])
+
             for raw_line in proc.stdout:
+                _last_output[0] = time.time()
                 line = raw_line.strip()
                 if not line:
                     continue
@@ -546,7 +896,11 @@ def _robocopy_dir(
                 if m:
                     # ── Robocopy intra-file percentage line ─────────────
                     pct = float(m.group(1)) / 100.0
-                    if not _in_pct_block[0]:
+                    if _open_file[0]:
+                        # name-first order: these lines belong to the file whose
+                        # name line was just seen (its size is already known)
+                        _open_pct_max[0] = max(_open_pct_max[0], pct * 100.0)
+                    elif not _in_pct_block[0]:
                         _in_pct_block[0] = True
                         _start_next_file()
                     if _cur_size[0] > 0:
@@ -569,11 +923,10 @@ def _robocopy_dir(
                     continue
 
                 # ── Completion / filename line ───────────────────────────
-                _in_pct_block[0] = False
-
                 parts = line.split("\t")
                 fname = parts[-1].strip() if parts else line
                 if not fname:
+                    _in_pct_block[0] = False
                     continue
 
                 # Skip directory summary lines — robocopy prints these to
@@ -584,18 +937,18 @@ def _robocopy_dir(
                 # increment _rc_files.  Same applies to forward-slash paths.
                 if fname.endswith("\\") or fname.endswith("/"):
                     logger.debug(f"[robocopy-stdout] SKIPPED dir-summary line: {line!r}")
+                    _in_pct_block[0] = False
                     continue
 
+                # A new name line ends the previous file of a name-first block.
+                _finish_open_file()
                 _cur_fname[0] = fname
 
                 # Parse robocopy's own reported byte count (middle field).
-                # Format: "\t    SIZE\tFILENAME"
+                # Format: "\t    SIZE\tFILENAME"  (SIZE may be "1.0 g" without /BYTES)
                 _reported_size = 0
                 if len(parts) >= 3:
-                    try:
-                        _reported_size = int(parts[-2].strip().replace(",", ""))
-                    except (ValueError, IndexError):
-                        pass
+                    _reported_size = _parse_rc_size(parts[-2])
 
                 # Fall back to pre-scan map only when robocopy didn't print size
                 if _reported_size > 0:
@@ -604,30 +957,35 @@ def _robocopy_dir(
                     _rel_key = (dir_prefix + "\\" + fname).lstrip("\\") if dir_prefix and dir_prefix != "." else fname
                     _fsz = _size_map.get(_rel_key, _size_map.get(fname, _basename_map.get(fname, 0)))
 
-                # Credit remaining bytes (those not yet emitted via % lines)
-                remaining = _fsz - _cur_credited[0]
-                if remaining > 0:
-                    _rc_bytes[0] += remaining
-
-                _cur_size[0]    = _fsz
-                _cur_credited[0] = 0
-                _rc_files[0]   += 1
-
-                if progress_cb is not None:
-                    try:
-                        progress_cb(
-                            _rc_files[0],
-                            total_files or 1,
-                            fname,
-                            _rc_bytes[0],
-                            total_bytes,
-                        )
-                    except Exception:
-                        pass
+                if _in_pct_block[0]:
+                    # Percentage lines came first (percent-first order): part of
+                    # this file is already credited; credit the rest and count it.
+                    _in_pct_block[0] = False
+                    remaining = _fsz - _cur_credited[0]
+                    if remaining > 0:
+                        _rc_bytes[0] += remaining
+                    _cur_size[0]    = _fsz
+                    _cur_credited[0] = 0
+                    _rc_files[0]   += 1
+                    _emit_progress(fname)
+                else:
+                    # Name first: the % lines that follow belong to this file.
+                    # Its bytes are credited from them and the rest when it ends
+                    # (next name line / end of output) - never both in full.
+                    _open_file[0]    = True
+                    _open_name[0]    = fname
+                    _open_pct_max[0] = 0.0
+                    _cur_size[0]     = _fsz
+                    _cur_credited[0] = 0
 
                 if cancel_event is not None and cancel_event.is_set():
                     proc.terminate()
                     raise InterruptedError("Backup cancelled by user")
+
+            # End of output: the last file of a name-first block is done - unless
+            # its percentage lines stopped short of 100 % (process died / cancelled).
+            if _open_file[0] and (_open_pct_max[0] == 0.0 or _open_pct_max[0] >= 100.0):
+                _finish_open_file()
         _reader = threading.Thread(target=_read_stdout, daemon=True)
         _reader.start()
 
@@ -641,41 +999,77 @@ def _robocopy_dir(
         # Fix: every 0.25 s, walk the destination and sum file sizes.  The delta
         # from the last poll is the bytes robocopy wrote in that interval — emit
         # it as a progress callback so the bar, speed, and ETA stay live.
-        _last_polled_bytes = [0]
-        _last_poll_time    = [time.time()]
-        _poll_fname        = [files_to_copy[0]["path"] if files_to_copy else ""]
+        # The poll walks the DESTINATION with scandir.  That is only affordable (and
+        # only meaningful) for the one-shot full-tree copy into an empty destination;
+        # see _poll_state["enabled"].  For per-folder copies it is never enabled:
+        # on a destination that already holds ~90k files every robocopy call (one
+        # per folder) started another walk of the whole share over SMB, and the
+        # walk counted files that were already there, so the bar sat near 100 %
+        # from the first second.  robocopy's own stdout drives progress there.
+        _poll_fname = [files_to_copy[0]["path"] if files_to_copy else ""]
+        _POLL_WALK_BUDGET_S = 5.0
+
+        def _sum_dir_bytes(root_dir):
+            """Sum file sizes below *root_dir*; None if it ran out of time or was cancelled.
+
+            The walk used to be impossible to interrupt: on a big share it held
+            this loop (and Cancel) for minutes.  It now checks the clock and
+            cancel_event between directory entries.
+            """
+            deadline = time.time() + _POLL_WALK_BUDGET_S
+            total = 0
+            seen = 0
+            stack = [str(root_dir)]
+            while stack:
+                d = stack.pop()
+                try:
+                    with os.scandir(d) as it:
+                        for e in it:
+                            seen += 1
+                            if seen % 100 == 0 and (
+                                time.time() > deadline
+                                or (cancel_event is not None and cancel_event.is_set())
+                            ):
+                                return None
+                            try:
+                                if e.is_dir(follow_symlinks=False):
+                                    stack.append(e.path)
+                                elif e.is_file(follow_symlinks=False):
+                                    total += e.stat(follow_symlinks=False).st_size
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+                if time.time() > deadline or (cancel_event is not None and cancel_event.is_set()):
+                    return None
+            return total
 
         def _poll_dest_progress():
-            """Sum sizes of all files currently in dst_path and emit progress.
+            """Sum sizes of all files in dst_path and emit progress (full-tree mode only).
 
-            The poll gives approximate real-time byte progress while robocopy is
-            running, but it MUST NOT push bytes_done to >= total_bytes.  Only
-            _read_stdout (which parses robocopy's actual completion lines) should
-            be allowed to declare a file "done".  If the poll reports full size
-            prematurely (robocopy pre-allocates the destination file before
-            writing data, or the scan under-counted total_bytes), the UI would
-            flash "100% Finalizing…" and then jump backward when _read_stdout
-            emits the real in-progress value — causing the visible oscillation.
-            Fix: clamp the emitted bytes_done to at most (total_bytes - 1).
+            Must not push bytes_done to >= total_bytes: only _read_stdout may declare
+            the copy finished, otherwise the UI flashes "100% Finalizing" and jumps back.
             """
-            if progress_cb is None or not dst_path.exists():
+            if progress_cb is None or not _poll_state["enabled"]:
+                return
+            if time.time() - _poll_state["last"] < _poll_state["gap"]:
                 return
             try:
-                total_written = 0
-                for _fp in dst_path.rglob("*"):
-                    if _fp.is_file():
-                        try:
-                            total_written += _fp.stat().st_size
-                        except OSError:
-                            pass
+                _t0 = time.time()
+                total_written = _sum_dir_bytes(dst_path)
                 now = time.time()
-                _last_poll_time[0] = now
-                # Only emit if bytes actually grew — skip spurious 0-delta calls.
-                if total_written <= _last_polled_bytes[0]:
+                _poll_state["last"] = now
+                if total_written is None:
+                    # Too slow (or cancelled): stop polling for the rest of this run.
+                    _poll_state["enabled"] = False
+                    logger.info("[robocopy-dir] destination walk exceeded "
+                                f"{_POLL_WALK_BUDGET_S:.0f}s - dest-size progress poll disabled")
                     return
-                _last_polled_bytes[0] = total_written
-                # Cap at (total_bytes - 1) so the poll never triggers "Finalizing…".
-                # _read_stdout is the authoritative source for the 100% transition.
+                # Spend at most ~10% of wall-time walking the destination.
+                _poll_state["gap"] = max(2.0, (now - _t0) * 10)
+                if total_written <= _poll_state["bytes"]:
+                    return
+                _poll_state["bytes"] = total_written
                 _capped = min(total_written, max(0, total_bytes - 1)) if total_bytes > 0 else total_written
                 try:
                     progress_cb(
@@ -699,7 +1093,23 @@ def _robocopy_dir(
                     pass
                 _reader.join(timeout=2)
                 return False
-            time.sleep(0.25)
+            # Wait for the process, waking every 0.25 s for the Cancel check.  This
+            # used to be time.sleep(0.25): a per-folder backup makes one robocopy
+            # call per folder, and each call then sat idle up to 250 ms after
+            # robocopy had already exited (thousands of folders = many minutes).
+            # wait() returns the moment the process ends.
+            try:
+                proc.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                pass
+            # A silent robocopy for a long time means a stuck SMB request or a
+            # very slow file.  Say so in the log instead of looking frozen.
+            if time.time() - _last_output[0] >= _RC_STALL_WARN_S:
+                _last_output[0] = time.time()
+                logger.warning(
+                    f"[robocopy] no output for {_RC_STALL_WARN_S // 60} min "
+                    f"(still running; folder {dir_prefix or '<tree>'!r}) - "
+                    f"slow link, a very large file, or a stuck SMB request")
             # Emit dest-size progress so UI shows live MB/s + ETA even with /MT
             _poll_dest_progress()
 
@@ -726,28 +1136,76 @@ def _robocopy_dir(
         if files_to_copy:
             # Group changed files by their parent directory (relative to src root)
             # so we can call robocopy once per directory rather than once per file.
+            # A directory with a very long file list is split over several calls
+            # (command-line length limit) - see _split_rc_items().
             from collections import defaultdict
-            _dir_files: dict = defaultdict(list)
+            _dir_files: dict = defaultdict(list)     # rel_dir -> [(filename, entry)]
             for entry in files_to_copy:
                 rel = entry["path"].replace("/", "\\")
-                rel_dir  = str(Path(rel).parent)   # e.g. "subdir" or "."
-                filename = Path(rel).name
-                _dir_files[rel_dir].append(filename)
+                _dir_files[str(Path(rel).parent)].append((Path(rel).name, entry))
 
-            for rel_dir, filenames in _dir_files.items():
+            _failed: list = []
+            _consecutive_failures = 0
+            _gave_up = False
+            _hb_last = time.time()
+            _dir_total = len(_dir_files)
+            _dir_i = 0
+            for rel_dir, items in _dir_files.items():
+                _dir_i += 1
                 src_dir = src if rel_dir == "." else str(Path(src) / rel_dir)
                 dst_dir = dst if rel_dir == "." else str(dst_path / rel_dir)
-                cmd = [
-                    "robocopy", src_dir, dst_dir,
-                    *filenames,
-                    "/J",
-                    "/COPY:DAT",
-                    "/R:2", "/W:3",
-                    "/NJH", "/NJS",   # keep /NFL removed so filenames appear in stdout
-                ]
-                if not _run_robocopy(cmd, dir_prefix=rel_dir):
-                    return False, _rc_files[0], _rc_bytes[0]
-            return True, _rc_files[0], _rc_bytes[0]
+                for chunk in _split_rc_items(items):
+                    if _gave_up:
+                        _failed.extend(e for _n, e in chunk)
+                        continue
+                    names = [n for n, _e in chunk]
+                    cmd = [
+                        "robocopy", src_dir, dst_dir,
+                        *names,
+                        *(["/J"] if unbuffered else []),
+                        "/COPY:DAT",
+                        "/R:2", "/W:3",
+                        "/NJH", "/NJS",   # keep /NFL removed so filenames appear in stdout
+                    ]
+                    _files_before, _bytes_before = _rc_files[0], _rc_bytes[0]
+                    if _run_robocopy(cmd, dir_prefix=rel_dir, names=set(names)):
+                        _consecutive_failures = 0
+                        if time.time() - _hb_last >= 60:
+                            _hb_last = time.time()
+                            logger.info(
+                                f"[robocopy-dir] progress: folder {_dir_i}/{_dir_total}, "
+                                f"{_rc_files[0]} file(s), {_human_size(_rc_bytes[0])} copied so far")
+                        continue
+                    if cancel_event is not None and cancel_event.is_set():
+                        return False, _rc_files[0], _rc_bytes[0]
+                    # One folder failed: remember its files, keep going with the
+                    # others.  Counters are rolled back because the caller will
+                    # copy these files again (no double counting).
+                    _rc_files[0], _rc_bytes[0] = _files_before, _bytes_before
+                    _failed.extend(e for _n, e in chunk)
+                    _consecutive_failures += 1
+                    logger.warning(
+                        f"[robocopy_dir] folder {rel_dir!r}: robocopy failed for "
+                        f"{len(chunk)} file(s) - continuing with the remaining folders"
+                    )
+                    if _consecutive_failures >= _RC_MAX_CONSECUTIVE_FAILURES:
+                        _gave_up = True
+                        logger.warning(
+                            f"[robocopy_dir] {_consecutive_failures} robocopy calls in a "
+                            f"row failed - not trying robocopy for the remaining files"
+                        )
+            if failed_entries is not None:
+                failed_entries.extend(_failed)
+            return (not _failed), _rc_files[0], _rc_bytes[0]
+
+        # Destination-size poll: only for this one-shot full-tree copy, and only when
+        # the destination is empty (so the bytes found there are bytes THIS run wrote).
+        try:
+            with os.scandir(dst) as _it:
+                _poll_state["enabled"] = next(_it, None) is None
+        except OSError:
+            _poll_state["enabled"] = False
+        _poll_state["last"] = time.time()
 
         # ── Full backup mode: copy entire tree in one shot ──────────────────
         cmd = [
@@ -756,7 +1214,7 @@ def _robocopy_dir(
             dst,
             "/E",        # copy subdirectories including empty ones
             "/XD", ".backupsys_meta",  # never copy our internal history-stub folder
-            "/J",        # unbuffered I/O — faster for large files on SMB
+            *(["/J"] if unbuffered else []),  # unbuffered I/O (see _RC_UNBUFFERED_SAME_HOST)
             "/COPY:DAT", # copy Data, Attributes, Timestamps
             "/MT:4",     # 4 threads — /MT:8 suppresses per-file % progress lines;
                          # /MT:4 balances throughput with progress visibility.
@@ -893,11 +1351,15 @@ class BackupThrottler:
         
         now = time.strftime("%H:%M")
         for window in self.schedule:
-            start = window.get("start", "")
-            end = window.get("end", "")
-            max_mbps = window.get("max_mbps", 0.0)
-            if start and end and self._time_in_range(now, start, end):
-                return int(max_mbps * 1024 * 1024)
+            try:
+                start = window.get("start", "")
+                end = window.get("end", "")
+                if start and end and self._time_in_range(now, start, end):
+                    return int(float(window.get("max_mbps") or 0.0) * 1024 * 1024)
+            except (AttributeError, TypeError, ValueError):
+                # A hand-edited / null schedule entry must not abort a running
+                # backup (this is called for every copied chunk): ignore it.
+                continue
         return self.max_bytes_per_sec
     
     def _time_in_range(self, current: str, start: str, end: str) -> bool:
@@ -947,7 +1409,7 @@ def _fix_path(path: str) -> str:
     if m:
         drive = m.group(1).upper()
         rest  = (m.group(2) or "").replace("/", "\\")
-        return f"{drive}:{rest}" if rest else f"{drive}\\"
+        return f"{drive}:{rest}" if rest else f"{drive}:\\"
     m2 = re.match(r'^([a-zA-Z]):/(.*)$', path)
     if m2:
         drive = m2.group(1).upper()
@@ -977,23 +1439,176 @@ def _is_excluded(rel_path: str, abs_path: Path, patterns: List[str]) -> bool:
     This mirrors the logic in watcher.py so that the file-system watcher and
     the backup engine always agree on which files are in scope.
     """
-    include_only = [p[1:] for p in patterns if p.startswith("!")]
+    # Same parsing as the watcher (handlers.base.include_only_patterns): junk
+    # entries (null / numbers in a hand-edited config.json) are ignored instead
+    # of raising on every file, and a bare "!" is not an include rule (it used to
+    # switch on whitelist mode with nothing matching = every file excluded).
+    patterns = [p for p in (patterns or ()) if isinstance(p, str)]
+    # Whitespace around a rule is ignored, exactly like the watcher does
+    # (handlers.base.include_only_excluded strips every rule): "!*.docx " used to be
+    # reported by the watcher but never matched here, so the change was queued and
+    # the file was never copied.
+    include_only = [p[1:].strip() for p in patterns if p.startswith("!") and p[1:].strip()]
     exclude_only = [p      for p in patterns if not p.startswith("!")]
 
     if include_only:
         # Whitelist mode — exclude the file unless it matches an include rule.
+        # A rule that is exactly the file's NAME also counts, whatever
+        # characters it holds: fnmatch reads "report[1].xlsx" as a character
+        # class (it matches "report1.xlsx", never the file of that name), so a
+        # file the user named literally was reported by the watcher
+        # (handlers.base.include_only_excluded compares plain names literally)
+        # but never backed up.
+        _name_n = os.path.normcase(abs_path.name)
         return not any(
             fnmatch.fnmatch(abs_path.name, pat) or fnmatch.fnmatch(rel_path, pat)
+            or os.path.normcase(pat.strip()) == _name_n
             for pat in include_only
         )
 
     # Normal blacklist mode — unchanged behaviour.
     parts = Path(rel_path).parts
     for pat in exclude_only:
+        pat = pat.rstrip("/\\") or pat   # folder-style "dir/" patterns
         if fnmatch.fnmatch(rel_path, pat):              return True
         if fnmatch.fnmatch(abs_path.name, pat):         return True
         if any(fnmatch.fnmatch(p, pat) for p in parts): return True
+        # Path-style pattern ("sub/dir", "cache/*"): it names a FOLDER, so also
+        # match it against every ancestor folder of the file.  Matching only the
+        # whole relative path let every file below such a folder get backed up
+        # (and the watcher now agrees: handlers/base.py _is_excluded).
+        if "/" in pat or "\\" in pat:
+            _pat_n = pat.replace("\\", "/")
+            for _i in range(1, len(parts)):
+                if fnmatch.fnmatch("/".join(parts[:_i]), _pat_n):
+                    return True
     return False
+
+
+def backup_folder_suffix(watch_name: str) -> str:
+    """The ``__<name>`` tail of every backup folder ``run_backup`` creates for a watch.
+
+    Backup folders are named ``<YYYYmmdd_HHMMSS_ffffff>__<safe_name>`` where
+    ``safe_name`` replaces every non-alphanumeric character of the watch name
+    with ``_``.  Keep this in sync with run_backup().
+    """
+    return "__" + "".join(c if c.isalnum() else "_" for c in (watch_name or ""))
+
+
+def watch_backup_dirs(destination, watch_name: str) -> list:
+    """Backup folders of ONE watch below *destination*, newest first.
+
+    Matches the whole ``__<safe_name>`` tail, not a substring: the chart and
+    the CLI used to match ``safe_name in folder_name``, so the watch "docs" also
+    picked up the folders of "my_docs" and "docs2" (and a watch with an empty or
+    numeric name matched the timestamp of EVERY folder), mixing other watches'
+    sizes into its storage chart.  Never raises: an unreadable destination
+    yields ``[]``.
+    """
+    # <date>_<time>[_<microseconds>] + "__" + safe_name, and nothing else: an
+    # "endswith" test alone still matched "20261028_082739__my__docs" for "docs".
+    import re
+    pattern = re.compile(r"\d{8}_\d{6}(?:_\d+)?" + re.escape(backup_folder_suffix(watch_name)))
+    try:
+        found = [d for d in Path(destination).iterdir()
+                 if pattern.fullmatch(d.name) and d.is_dir()]
+    except OSError:
+        return []
+    return sorted(found, key=lambda d: d.name, reverse=True)
+
+
+def _canon_win_path(p: str) -> str:
+    """Path with '/' separators, no extended-length prefix and no trailing '/'."""
+    q = (p or "").strip().replace("\\", "/")
+    if q[:8].lower() == "//?/unc/":
+        q = "//" + q[8:]
+    elif q[:4] in ("//?/", "//./"):
+        q = q[4:]
+    return q.rstrip("/") if len(q) > 3 else q
+
+
+def _is_windows_abs_rule(pat: str) -> bool:
+    """A Windows drive path (D:\\x, D:/x) or a UNC path (\\\\host\\share)."""
+    q = (pat or "").strip()
+    if len(q) >= 3 and q[0].isalpha() and q[1] == ":" and q[2] in "\\/":
+        return True
+    return q.startswith("\\\\") or q.startswith("//")
+
+
+def _is_absolute_rule(pat: str) -> bool:
+    """True for a full path.  On Windows a rule starting with a single "/" or "\\"
+    is a rooted pattern, not a full path, so only drive and UNC paths count there;
+    elsewhere a path starting with "/" is a full path too."""
+    q = (pat or "").strip()
+    return _is_windows_abs_rule(q) or (os.name != "nt" and q.startswith("/"))
+
+
+def describe_exclude_problem(problem, source_root) -> str:
+    """English text for a problem returned by normalize_exclude_patterns (log use)."""
+    kind, rule = problem
+    if kind == "source":
+        return f"'{rule}' is the source folder itself - ignored (it would exclude everything)."
+    return (f"'{rule}' is not inside the source folder '{source_root}', so it will not "
+            f"exclude anything. Write the folder as a path below the source folder "
+            f"(for example 'Projects\\Old').")
+
+
+def normalize_exclude_patterns(patterns, source_root) -> tuple:
+    """Turn full-path exclusion rules into rules relative to the source folder.
+
+    Exclusion rules are matched against the path BELOW the source folder, so a
+    full path such as ``D:\\backups\\test2`` never matched anything (silently).
+    Returns ``(patterns, problems)`` where each problem is ``(kind, rule)`` with
+    kind ``"outside"`` or ``"source"`` (see describe_exclude_problem):
+
+      * a drive / UNC path inside the source becomes the relative rule
+        (``D:\\backups\\test2`` with source ``D:/backups`` -> ``test2``), compared
+        case-insensitively and ignoring ``/`` vs ``\\``;
+      * a full path OUTSIDE the source is kept as typed and reported: it cannot
+        exclude anything;
+      * the source folder itself is dropped and reported;
+      * everything else (names, wildcards, relative paths, ``!`` include-only
+        rules) is returned unchanged, in the same order, without duplicates.
+    """
+    out: list = []
+    warnings: list = []
+    root = _canon_win_path(str(source_root or ""))
+    for raw in (patterns or []):
+        # A null / bool / list in a hand-edited config.json is junk.  str() used
+        # to turn ``null`` into the rule "None", which silently excluded every
+        # file or folder really named "None" (_is_excluded ignores such entries
+        # for the same reason).  Numbers keep their old meaning ("2024").
+        if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+            continue
+        pat = raw if isinstance(raw, str) else str(raw)
+        if not pat.strip() or pat.startswith("!") or not _is_absolute_rule(pat):
+            if pat not in out:
+                out.append(pat)
+            continue
+        full = _canon_win_path(pat)
+        if not root:
+            if pat not in out:
+                out.append(pat)
+            continue
+        # Windows paths compare case-insensitively; POSIX paths do not.
+        _f = str.lower if _is_windows_abs_rule(pat) else (lambda x: x)
+        if _f(full) == _f(root):
+            warnings.append(("source", pat.strip()))
+            continue
+        # A drive root ("D:/") or "/" already ends with the separator; adding
+        # another one made every rule under such a source look "outside".
+        _prefix = root if root.endswith("/") else root + "/"
+        if _f(full).startswith(_f(_prefix)):
+            rel = full[len(_prefix):].strip("/")
+            if "\\" in pat:
+                rel = rel.replace("/", "\\")
+            if rel not in out:
+                out.append(rel)
+            continue
+        warnings.append(("outside", pat.strip()))
+        if pat not in out:
+            out.append(pat)
+    return out, warnings
 
 
 def safe_path(requested: str, allowed_roots: List[str]) -> Optional[str]:
@@ -1017,7 +1632,7 @@ def safe_path(requested: str, allowed_roots: List[str]) -> Optional[str]:
                 if os.name == "nt":
                     res_str  = str(resolved).lower()
                     root_str = str(root_resolved).lower()
-                    if res_str == root_str or res_str.startswith(root_str + os.sep.lower()):
+                    if res_str == root_str or res_str.startswith(root_str.rstrip(os.sep) + os.sep):
                         return str(resolved)
                 else:
                     resolved.relative_to(root_resolved)
@@ -1085,6 +1700,17 @@ def _dest_already_identical(src_file: Path, dest_file: Path) -> bool:
 # recomputed hash made every encrypted backup report valid=False.
 EXCLUDE = {"BACKUP.sha256", "MANIFEST.json", "MANIFEST.json.enc"}
 
+# Temporary names used while rotating an encryption key (see
+# rotate_encryption_key).  They never belong to the backup's content hash.
+_ROTATE_STAGE_SUFFIX = ".rotate-stage"
+_ROTATE_OLD_SUFFIX   = ".rotate-old"
+
+
+def _is_hashed_backup_file(fp) -> bool:
+    """True if *fp* is part of the backup content covered by BACKUP.sha256."""
+    return (fp.is_file() and fp.name not in EXCLUDE
+            and not fp.name.endswith((_ROTATE_STAGE_SUFFIX, _ROTATE_OLD_SUFFIX)))
+
 
 class _HashingWriter:
     """Wraps a writable file-like object and computes SHA-256 over every byte
@@ -1141,14 +1767,15 @@ def hash_directory(path: str) -> str:
     # Count depth relative to the backup root, not absolute path
     _root_depth = path.count(os.sep)
 
-    for fp in sorted(root.rglob("*")):
-        if fp.is_file() and fp.name not in EXCLUDE:
-            # Guard against deep symlink loops only
-            if str(fp).count(os.sep) - _root_depth > 40:
-                continue
-            rel = str(fp.relative_to(root))
-            h.update(rel.encode())
-            h.update(hash_file(str(fp)).encode())
+    # Sort by the relative-path string (the order run_backup() writes
+    # BACKUP.sha256 in), not by Path component order - see validate_backup().
+    for rel, fp in sorted((str(_f.relative_to(root)), _f) for _f in root.rglob("*")
+                          if _is_hashed_backup_file(_f)):
+        # Guard against deep symlink loops only
+        if str(fp).count(os.sep) - _root_depth > 40:
+            continue
+        h.update(rel.encode())
+        h.update(hash_file(str(fp)).encode())
     return h.hexdigest()
 
 
@@ -1196,6 +1823,7 @@ def _flush_smb_dir_cache(path: str) -> None:
         import ctypes.wintypes as wt
         kernel32 = ctypes.windll.kernel32
         ntdll    = ctypes.windll.ntdll
+        kernel32.CreateFileW.restype = wt.HANDLE   # so INVALID_HANDLE_VALUE compares correctly
 
         # ── Layer 1: NtQueryDirectoryFile with RestartScan ────────────────
         # Open directory handle, then call NtQueryDirectoryFile with
@@ -1331,6 +1959,45 @@ def _flush_smb_dir_cache(path: str) -> None:
 flush_smb_dir_cache = _flush_smb_dir_cache
 
 
+def _fast_path_changes(root, changed_paths) -> Optional[set]:
+    """Root-relative paths for build_snapshot's changed-files fast path, or None.
+
+    The watcher emits absolute paths; build_snapshot works with paths relative to
+    *root*.  None means "do not use the fast path, walk the whole tree", because
+    patching the previous snapshot would give a wrong result when a flagged path
+
+      * is not below *root* - a remote source's "remote_tick" row carries the
+        REMOTE path while the scan runs on a freshly downloaded temp folder, and
+        a UNC / mapped-drive / 8.3 spelling of the root does not match either.
+        Such a path used to be joined onto the root (an absolute path wins), so
+        a file outside the source landed in the snapshot under its absolute
+        path, and a remote source never saw any change at all;
+      * is an existing FOLDER (deleted and put back): the files inside it are
+        unknown here, and the folder itself used to be added as a file.
+    """
+    root_str = str(root).rstrip("/\\").replace("/", os.sep)
+    out = set()
+    for cp in changed_paths or ():
+        if not cp or not isinstance(cp, str):
+            continue
+        c = cp.replace("/", os.sep)
+        # normcase = lower-casing on Windows only: a case-sensitive file system
+        # must not treat a sibling folder "src" as being inside "Src".
+        if os.path.normcase(c).startswith(os.path.normcase(root_str) + os.sep):
+            c = c[len(root_str) + 1:]
+        elif os.path.isabs(c) or os.path.splitdrive(c)[0] or c.startswith(os.sep):
+            return None
+        if not c or c == "." or ".." in c.split(os.sep):
+            return None
+        try:
+            if os.path.isdir(os.path.join(str(root), c)):
+                return None
+        except OSError:
+            pass
+        out.add(c)
+    return out or None
+
+
 def build_snapshot(
     path: str,
     previous: Optional[Dict] = None,
@@ -1340,6 +2007,8 @@ def build_snapshot(
     cancel_event=None,
     changed_paths: Optional[List[str]] = None,
     skipped_symlinks: Optional[List[str]] = None,
+    excluded_stats: Optional[dict] = None,
+    partial_ok: bool = True,
 ) -> Dict[str, dict]:
     """
     Walk *path* and return a snapshot dict:
@@ -1366,6 +2035,21 @@ def build_snapshot(
 
     if not root.exists():
         return {}
+
+    # FIX: when the Windows thread-timeout below gave up on a scan, the worker
+    # thread kept walking (up to 2 h on UNC paths) and kept competing with the
+    # copy for the SMB link.  Every cancel check in the scan now also looks at
+    # this private event, which the timeout handler sets.
+    _abandon_scan = threading.Event()
+    _caller_cancel = cancel_event
+
+    class _ScanStop:
+        @staticmethod
+        def is_set() -> bool:
+            return _abandon_scan.is_set() or (
+                _caller_cancel is not None and _caller_cancel.is_set())
+
+    cancel_event = _ScanStop()
 
     # Network/UNC paths are slow to enumerate — give them much more time.
     # 300s (5 min) is too short for large network shares.
@@ -1415,22 +2099,15 @@ def build_snapshot(
         # This turns an O(all files) scan into an O(changed files) scan.
         # We fall back to the full rglob if no previous snapshot exists (first
         # backup) or if changed_paths is None/empty (scheduled full-scan).
-        if changed_paths and previous and not root.is_file():
+        # The fast path is only taken when every flagged path can be mapped to a
+        # file below the root (see _fast_path_changes); otherwise the tree is
+        # walked in full, which is always correct.
+        _fast_set = (_fast_path_changes(root, changed_paths)
+                     if changed_paths and previous and not root.is_file() else None)
+        if _fast_set is not None:
             snapshot.update(previous)  # inherit all unchanged entries
-            # Normalise changed_paths: the watcher emits absolute paths but
-            # build_snapshot works in relative paths (relative to root).
-            # Convert any absolute path that starts with root to a relative path;
-            # leave already-relative paths unchanged so callers that pass relative
-            # paths continue to work correctly.
-            _root_str = str(root).rstrip("/\\")
-            _norm_changed = []
-            for _cp in changed_paths:
-                _cp_norm = _cp.replace("/", os.sep)
-                _root_norm = _root_str.replace("/", os.sep)
-                if _cp_norm.lower().startswith(_root_norm.lower() + os.sep):
-                    _cp_norm = _cp_norm[len(_root_norm) + 1:]
-                _norm_changed.append(_cp_norm)
-            changed_set = set(_norm_changed)
+            changed_set = _fast_set
+            _gone = set()       # paths that no longer exist and were not known files
             for rel in changed_set:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("Backup cancelled by user")
@@ -1444,8 +2121,12 @@ def build_snapshot(
                         logger.debug("[suppressed] Exception ignored near: try: |                         scan_cb(rel) |                     except Interru", exc_info=True)
                         pass
                 if not fp.exists() or fp.is_symlink():
-                    # File was deleted — remove from snapshot
-                    snapshot.pop(rel, None)
+                    # File was deleted — remove from snapshot.  If it was not a
+                    # known file it may be a deleted FOLDER (the watcher records
+                    # the folder itself when it cannot list its files): the
+                    # files below it must go too.
+                    if snapshot.pop(rel, None) is None:
+                        _gone.add(rel)
                     continue
                 if exclude_patterns and _is_excluded(rel, fp, exclude_patterns):
                     snapshot.pop(rel, None)
@@ -1455,6 +2136,14 @@ def build_snapshot(
                     snapshot[rel] = {"hash": "", "size": st.st_size, "mtime": st.st_mtime}
                 except (IOError, OSError, PermissionError):
                     snapshot.pop(rel, None)
+            if _gone:
+                # One pass over the snapshot (each key checked against its own
+                # ancestors) instead of one prefix scan per deleted path.
+                for _k in list(snapshot):
+                    _parts = _k.split(os.sep)
+                    if any(os.sep.join(_parts[:_i]) in _gone
+                           for _i in range(1, len(_parts))):
+                        del snapshot[_k]
             return snapshot
 
         # -------------------------
@@ -1463,12 +2152,23 @@ def build_snapshot(
         if root.is_file():
             try:
                 stat = root.stat()
-                snapshot[root.name] = {
-                    # Always skip hashing during scan — copy phase backfills it.
-                    "hash": "",
-                    "size": stat.st_size,
-                    "mtime": stat.st_mtime,
-                }
+                _prev_entry = previous.get(root.name) if previous else None
+                if (_prev_entry
+                        and _prev_entry.get("mtime") == stat.st_mtime
+                        and _prev_entry.get("size") == stat.st_size):
+                    # Unchanged since the last backup: keep the entry WITH its
+                    # backfilled hash (same reuse as the directory scan).  A
+                    # fresh hash="" entry differs from the stored real hash in
+                    # diff_snapshots, so an unchanged single-file source was
+                    # re-copied as "modified" on every incremental run.
+                    snapshot[root.name] = _prev_entry
+                else:
+                    snapshot[root.name] = {
+                        # Always skip hashing during scan — copy phase backfills it.
+                        "hash": "",
+                        "size": stat.st_size,
+                        "mtime": stat.st_mtime,
+                    }
             except InterruptedError:
                 raise
             except (IOError, OSError, PermissionError):
@@ -1483,16 +2183,38 @@ def build_snapshot(
         # directory listing — on Windows/UNC this means ONE network request per
         # directory instead of one per file (as rglob + fp.stat() would do).
         # This dramatically speeds up the scan phase on network shares.
-        def _walk(dir_path: Path, rel_prefix: str):
-            try:
-                entries = list(os.scandir(str(dir_path)))
-            except (OSError, PermissionError):
-                return
-            logger.info(
-                f"[snapshot] os.scandir({str(dir_path)!r}) returned "
-                f"{len(entries)} raw entries: "
-                f"{[e.name for e in entries]}"
-            )
+        _scan_state = {"last_beat": time.time(), "t0": time.time(), "dirs": 0}
+
+        def _handle_dir(dir_path, rel_prefix, entries):
+            """Process the listing of ONE folder; return its sub-folders.
+
+            Runs on the scan thread only (the listings themselves may be read
+            ahead by helper threads on a network share, see _walk_tree), so the
+            snapshot, the counters and scan_cb need no locking.
+            """
+            if entries is None:
+                return ()                     # unreadable / vanished folder
+            _scan_state["dirs"] += 1
+            # Heartbeat: a scan of a big share runs for minutes.  Without a log
+            # line it cannot be told apart from a hang (the log showed nothing
+            # between "starting" and "finished").
+            _now_hb = time.time()
+            if _now_hb - _scan_state["last_beat"] >= SCAN_HEARTBEAT_SEC:
+                _scan_state["last_beat"] = _now_hb
+                logger.info(
+                    f"[snapshot] still scanning '{path}' - {len(snapshot)} file(s) in "
+                    f"{_scan_state['dirs']} folder(s) after "
+                    f"{_now_hb - _scan_state['t0']:.0f}s")
+            # FIX: was logger.info with every entry name for EVERY directory of
+            # every scan — tens of thousands of log lines per scan on big shares
+            # (CPU + disk I/O on the hot path, and customer file names in the log).
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    f"[snapshot] os.scandir({str(dir_path)!r}) returned "
+                    f"{len(entries)} raw entries: "
+                    f"{[e.name for e in entries]}"
+                )
+            subdirs = []
             for entry in entries:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("Backup cancelled by user")
@@ -1520,11 +2242,22 @@ def build_snapshot(
                         # mirrors a growing pile of stale MANIFEST.json stubs.
                         if entry.name == ".backupsys_meta":
                             continue
-                        _walk(Path(entry.path), rel + os.sep)
+                        subdirs.append((entry.path, rel + os.sep))
                         continue
                     if not entry.is_file(follow_symlinks=False):
                         continue
                     if exclude_patterns and _is_excluded(rel, Path(entry.path), exclude_patterns):
+                        if excluded_stats is not None:
+                            # Counted so the log can say what the rules skipped.
+                            excluded_stats["files"] = excluded_stats.get("files", 0) + 1
+                            try:
+                                excluded_stats["bytes"] = (excluded_stats.get("bytes", 0)
+                                                           + entry.stat(follow_symlinks=False).st_size)
+                            except OSError:
+                                pass
+                            _smp = excluded_stats.setdefault("samples", [])
+                            if len(_smp) < 3:
+                                _smp.append(rel)
                         continue
                     # Use cached stat from scandir — no extra network round-trip
                     st = entry.stat(follow_symlinks=False)
@@ -1549,8 +2282,11 @@ def build_snapshot(
                     raise
                 except (IOError, OSError, PermissionError):
                     continue
+            return subdirs
 
-        _walk(root, "")
+        # On a network share several folders are listed at the same time (the
+        # scan is bound by SMB round-trip latency); a local path lists one by one.
+        _walk_tree(str(root), _handle_dir, cancel_event, workers=_list_workers(path))
         return snapshot
 
     # -------------------------------------------------
@@ -1572,13 +2308,27 @@ def build_snapshot(
         thread.join(timeout=timeout_sec)
 
         if thread.is_alive():
+            # Stop the leftover scan, then work on a copy: the thread may still add
+            # an entry or two before it notices the stop flag.
+            _abandon_scan.set()
+            if not partial_ok:
+                # A backup must never treat a half-finished scan as the whole
+                # share: every file not seen yet would look deleted.
+                logger.error(
+                    f"[snapshot] Timed out scanning '{path}' after {timeout_sec}s "
+                    f"- failing the run instead of using a partial file list")
+                raise ScanStalledError(tr(
+                    "Scanning '{path}' took longer than {minutes} minutes and was stopped, "
+                    "so an incomplete file list is not used.",
+                    path=path, minutes=max(1, int(timeout_sec) // 60)))
             partial = result_container.get("data", {})
-            n = len(partial) if isinstance(partial, dict) else 0
+            partial = dict(partial) if isinstance(partial, dict) else {}
             logger.warning(
                 f"[snapshot] Timed out scanning '{path}' after {timeout_sec}s "
-                f"— using {n} partial file(s) found so far"
+                f"— using {len(partial)} partial file(s) found so far "
+                f"(background scan stopped)"
             )
-            return partial if isinstance(partial, dict) else {}
+            return partial
 
         if exception_container.get("error"):
             raise exception_container["error"]
@@ -1590,8 +2340,17 @@ def build_snapshot(
     # -------------------------------------------------
     else:
 
+        # The alarm must abort the WHOLE scan.  It used to raise TimeoutError,
+        # which is an OSError: the scan's own "unreadable folder / file" handlers
+        # (``except OSError``) swallowed it, so the timeout silently turned into
+        # "skip the folder being listed" and the scan carried on with no timeout
+        # left - the rest of that folder then looked deleted.  A BaseException
+        # subclass passes through every ``except Exception`` / ``except OSError``.
+        class _SnapshotTimeout(BaseException):
+            pass
+
         def _timeout_handler(signum, frame):
-            raise TimeoutError(f"Snapshot scan exceeded {timeout_sec} seconds")
+            raise _SnapshotTimeout(f"Snapshot scan exceeded {timeout_sec} seconds")
 
         old_handler = None
         alarm_set = False
@@ -1607,9 +2366,25 @@ def build_snapshot(
         try:
             return _do_scan()
 
-        except TimeoutError:
-            logger.warning(f"[snapshot] Timed out scanning '{path}' — returning empty snapshot, next backup will be full")
-            return {}
+        except _SnapshotTimeout:
+            # Same contract as the Windows thread-timeout branch above.
+            if not partial_ok:
+                # A backup must never treat a half-finished (or empty) scan as
+                # the whole share: every file not seen yet would look deleted.
+                logger.error(
+                    f"[snapshot] Timed out scanning '{path}' after {timeout_sec}s "
+                    f"- failing the run instead of using a partial file list")
+                raise ScanStalledError(tr(
+                    "Scanning '{path}' took longer than {minutes} minutes and was stopped, "
+                    "so an incomplete file list is not used.",
+                    path=path, minutes=max(1, int(timeout_sec) // 60)))
+            partial = result_container.get("data", {})
+            partial = dict(partial) if isinstance(partial, dict) else {}
+            logger.warning(
+                f"[snapshot] Timed out scanning '{path}' after {timeout_sec}s "
+                f"- using {len(partial)} partial file(s) found so far"
+            )
+            return partial
 
         finally:
             if alarm_set:
@@ -1618,13 +2393,17 @@ def build_snapshot(
                     signal.signal(signal.SIGALRM, old_handler)
 
 
-def diff_snapshots(old: Dict, new: Dict, max_deletes: int = 500, size_only: bool = False) -> List[dict]:
+def diff_snapshots(old: Dict, new: Dict, max_deletes: Optional[int] = None, size_only: bool = False) -> List[dict]:
     """Compare two snapshots and return a list of change records.
 
-    max_deletes: cap the number of "deleted" entries recorded. When a stale
-    snapshot has thousands of old paths (e.g. user emptied the watched folder),
-    iterating all of them is slow and produces a huge changeset that is never
-    actually used for copying. We record up to max_deletes deletions and stop.
+    max_deletes: optional cap on the number of "deleted" entries returned.
+    The default (None) records EVERY deletion.  A cap used to default to 500,
+    but the caller replaces the baseline snapshot with the new one right
+    afterwards, so any deletion beyond the cap was never reported by a later
+    run either: emptying a folder of 700 files left 200 of them recorded
+    nowhere (no delete marker / history row, and a restore chain resurrected
+    them).  Walking the old snapshot is cheap; only pass a cap when the result
+    is used for display and the dropped entries do not matter.
 
     size_only: when True and both hashes are empty, treat a file as modified
     only when its *size* differs — mtime is ignored entirely.  Use this for
@@ -1678,12 +2457,12 @@ def diff_snapshots(old: Dict, new: Dict, max_deletes: int = 500, size_only: bool
                 "size": meta["size"],
             })
 
-    # Deleted — cap at max_deletes to avoid blocking on stale snapshots
+    # Deleted — every path in the old snapshot that is gone from the new one
     deleted_changes = []
     delete_count = 0
     for rel, meta in old.items():
         if rel not in new:
-            if delete_count >= max_deletes:
+            if max_deletes is not None and delete_count >= max_deletes:
                 break
             deleted_changes.append({
                 "type": "deleted",
@@ -1714,11 +2493,25 @@ class BackupIndex:
     _instance = None
     _lock = threading.Lock()
 
+    # Seconds a cached listing is trusted.  invalidate() only runs when THIS
+    # process finishes a backup, so without an expiry the cache never noticed
+    # anything else: a share that was offline on the first call stayed "empty"
+    # until the next backup, and backup folders deleted by hand (old backups
+    # are removed manually) kept being listed - the integrity scheduler then
+    # validated a folder that no longer existed and raised a false FAILED alert.
+    CACHE_TTL_SECONDS = 30.0
+
     def __new__(cls):
         if cls._instance is None:
             cls._instance = super().__new__(cls)
             cls._instance._cache: Dict[str, list] = {}   # destination → sorted backups
             cls._instance._dirty: set = set()
+            cls._instance._loaded_at: Dict[str, float] = {}   # destination → time.monotonic()
+            # destination → number of invalidate() calls.  get() rebuilds outside
+            # the lock; if an invalidate() lands meanwhile the rebuilt listing
+            # is already stale and must not be cached (the dirty flag it
+            # cleared would otherwise be lost for a whole CACHE_TTL_SECONDS).
+            cls._instance._gen: Dict[str, int] = {}
         return cls._instance
 
     def _norm(self, destination: str) -> str:
@@ -1739,17 +2532,22 @@ class BackupIndex:
 
     def invalidate(self, destination: str):
         with self._lock:
-            self._dirty.add(self._norm(destination))
+            _k = self._norm(destination)
+            self._dirty.add(_k)
+            self._gen[_k] = self._gen.get(_k, 0) + 1
 
     def get(self, destination: str, watch_id: Optional[str] = None) -> List[dict]:
         destination = self._norm(destination)
         with self._lock:
-            if destination not in self._dirty and destination in self._cache:
+            _age = time.monotonic() - self._loaded_at.get(destination, float("-inf"))
+            if (destination not in self._dirty and destination in self._cache
+                    and _age < self.CACHE_TTL_SECONDS):
                 backups = self._cache.get(destination, [])
                 if watch_id:
                     return [b for b in backups if b.get("watch_id") == watch_id]
                 return list(backups)
             self._dirty.discard(destination)
+            _gen_seen = self._gen.get(destination, 0)
 
         # Rebuild outside the lock so other threads aren't blocked during disk I/O
         dest = Path(destination)
@@ -1776,25 +2574,40 @@ class BackupIndex:
                 if not manifest_p.exists():
                     continue
                 try:
-                    with open(manifest_p) as f:
+                    with open(manifest_p, encoding="utf-8-sig") as f:
                         m = json.load(f)
                 except Exception:
                     continue
+                if not isinstance(m, dict):
+                    continue    # "null" / "[]" in a damaged manifest must not break the listing
                 m["backup_dir"]  = str(d)
                 hp = d / "BACKUP.sha256"
-                m["backup_hash"] = hp.read_text().split()[0] if hp.exists() else "N/A"
+                try:
+                    m["backup_hash"] = hp.read_text(encoding="utf-8").split()[0] if hp.exists() else "N/A"
+                except (OSError, ValueError, IndexError):
+                    m["backup_hash"] = "N/A"   # unreadable/empty hash file must not hide the whole backup
                 if "status" not in m:
                     m["status"] = "success" if m.get("files_copied", 0) > 0 else "failed"
                 backups.append(m)
 
         with self._lock:
-            self._cache[destination] = backups
+            if self._gen.get(destination, 0) != _gen_seen:
+                # Invalidated while we were reading the disk: serve this result
+                # once but leave the entry dirty so the next call re-reads.
+                self._dirty.add(destination)
+            elif dest.exists():
+                self._cache[destination] = backups
+                self._loaded_at[destination] = time.monotonic()
+            else:
+                # Missing / unreachable destination: do not remember "no
+                # backups" - the share may simply be offline right now.
+                self._cache.pop(destination, None)
+                self._loaded_at.pop(destination, None)
 
         if watch_id:
             return [b for b in backups if b.get("watch_id") == watch_id]
         return list(backups)
 
-    
 
     def get_by_id(self, destination: str, backup_id: str) -> Optional[Tuple[str, dict]]:
         for b in self.get(destination):
@@ -1857,7 +2670,9 @@ def _human_size(n) -> str:
         return "0 B"
     n = int(n)
     for unit in ("B", "KB", "MB", "GB"):
-        if n < 1024:
+        # Compare the ROUNDED value: 1048575 B is 1023.999 KB, which printed
+        # as "1024.0 KB" instead of "1.0 MB".
+        if n < 1024 and (unit == "B" or round(n, 1) < 1024):
             # Bytes are whole numbers — no decimal needed
             return f"{n} {unit}" if unit == "B" else f"{n:.1f} {unit}"
         n /= 1024
@@ -1947,8 +2762,24 @@ def _validate_key(key: str) -> bytes:
         )
 
 
-def _encrypt_file(src_path: str, dest_path: str, key: str) -> str:
+def _remove_partial(path: str) -> None:
+    """Best-effort delete of a half-written output file."""
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _encrypt_file(src_path: str, dest_path: str, key: str,
+                  cancel_event=None, pause_event=None, throttler=None) -> str:
     """Encrypt a file using streaming AES-256-GCM (or Fernet fallback).
+
+    ``cancel_event`` / ``pause_event`` / ``throttler`` behave as in the plain and
+    compressed copy paths: a cancel (also while paused) raises InterruptedError
+    between chunks, and the bandwidth limit is applied per chunk.  Whatever fails
+    or is cancelled, no partial ciphertext is left at *dest_path* - a truncated
+    file there would look like a finished backup copy.
 
     Processes the source in 1 MB chunks so arbitrarily large files are
     supported with constant ~2 MB RAM overhead.  Returns the SHA-256 hex
@@ -1987,9 +2818,21 @@ def _encrypt_file(src_path: str, dest_path: str, key: str) -> str:
 
             chunk_idx = 0
             while True:
+                if pause_event is not None and not pause_event.is_set():
+                    while not pause_event.is_set():
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError("Backup cancelled by user")
+                        pause_event.wait(timeout=0.25)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Backup cancelled by user")
                 plaintext = f_in.read(_AES_CHUNK)
                 if not plaintext:
                     break
+                if throttler:
+                    try:
+                        throttler.throttle(len(plaintext))
+                    except Exception:
+                        logger.debug("[suppressed] throttler failed", exc_info=True)
                 # Per-chunk nonce: XOR seed with little-endian index
                 idx_bytes = struct.pack("<Q", chunk_idx)[:12].ljust(12, b"\x00")
                 nonce = bytes(a ^ b for a, b in zip(nonce_seed, idx_bytes))
@@ -2010,6 +2853,9 @@ def _encrypt_file(src_path: str, dest_path: str, key: str) -> str:
 
         return out_hash.hexdigest()
 
+    except InterruptedError:
+        _remove_partial(dest_path)
+        raise                       # a cancel is not an encryption failure
     except (ImportError, RuntimeError) as _hazmat_err:
         # Fallback: use Fernet (confirmed working even on broken hazmat installs)
         logger.debug("AES-GCM unavailable (%s); falling back to Fernet encryption", _hazmat_err)
@@ -2024,9 +2870,11 @@ def _encrypt_file(src_path: str, dest_path: str, key: str) -> str:
                 f.write(ciphertext_f)
             return h
         except Exception as e_fernet:
+            _remove_partial(dest_path)
             raise RuntimeError(f"Encryption failed for {Path(src_path).name}: {e_fernet}")
 
     except Exception as e:
+        _remove_partial(dest_path)
         raise RuntimeError(f"Encryption failed for {Path(src_path).name}: {e}")
 
 
@@ -2093,11 +2941,16 @@ def _decrypt_bytes(data: bytes, key: str) -> bytes:
         while True:
             len_field = buf.read(4)
             if len(len_field) < 4:
-                break
+                # The EOF sentinel (length 0) is mandatory.  Silently accepting
+                # its absence let a truncated blob (cut at a chunk boundary)
+                # decrypt "successfully" to a shorter plaintext.
+                raise RuntimeError("encrypted data is truncated (EOF marker missing)")
             clen = struct.unpack("<I", len_field)[0]
             if clen == 0:
                 break
             ciphertext = buf.read(clen)
+            if len(ciphertext) != clen:
+                raise RuntimeError("encrypted data is truncated (incomplete chunk)")
             idx_bytes  = struct.pack("<Q", chunk_idx)[:12].ljust(12, b"\x00")
             nonce      = bytes(a ^ b for a, b in zip(nonce_seed, idx_bytes))
             out.write(cipher.decrypt(nonce, ciphertext, None))
@@ -2140,11 +2993,16 @@ def _decrypt_file(src_path: str, dest_path: str, key: str) -> None:
                 while True:
                     len_field = f_in.read(4)
                     if len(len_field) < 4:
-                        break
+                        # Mandatory EOF sentinel missing -> the file was truncated
+                        # (e.g. an interrupted upload cut at a chunk boundary).
+                        # Do not hand back a silently shortened plaintext.
+                        raise RuntimeError("file is truncated (EOF marker missing)")
                     clen = struct.unpack("<I", len_field)[0]
                     if clen == 0:
                         break   # EOF sentinel
                     ciphertext = f_in.read(clen)
+                    if len(ciphertext) != clen:
+                        raise RuntimeError("file is truncated (incomplete chunk)")
                     idx_bytes  = struct.pack("<Q", chunk_idx)[:12].ljust(12, b"\x00")
                     nonce      = bytes(a ^ b for a, b in zip(nonce_seed, idx_bytes))
                     plaintext  = cipher.decrypt(nonce, ciphertext, None)
@@ -2161,6 +3019,13 @@ def _decrypt_file(src_path: str, dest_path: str, key: str) -> None:
                 f.write(plaintext)
 
     except Exception as e:
+        # Never leave a partially decrypted (or empty) file behind that could be
+        # mistaken for a good restore.
+        try:
+            if os.path.exists(dest_path):
+                os.remove(dest_path)
+        except OSError:
+            pass
         raise RuntimeError(f"Decryption failed for {Path(src_path).name}: {e}")
 
 
@@ -2460,33 +3325,9 @@ def upload_to_gdrive(local_dir: str, cloud_config: dict, allowed_rel_paths: Opti
         import gzip as _gzip
         import tempfile as _tempfile
 
-        # ── Upfront cleanup: delete every .gz file from the GDrive folder ──
-        # Files backed up with compression are stored as .xlsx.gz, .docx.gz etc.
-        # We always upload the decompressed version, so any .gz already on
-        # GDrive (from previous runs before this fix, or re-runs) must be
-        # removed first. Running the sweep unconditionally at the start is
-        # more reliable than trying to delete after each individual upload.
-        try:
-            page_token = None
-            while True:
-                list_res = service.files().list(
-                    q=f"'{run_folder_id}' in parents and trashed = false",
-                    fields="nextPageToken, files(id, name)",
-                    pageToken=page_token,
-                    pageSize=100,
-                ).execute()
-                for gf in list_res.get("files", []):
-                    if gf["name"].endswith(".gz"):
-                        try:
-                            service.files().delete(fileId=gf["id"]).execute()
-                        except Exception:
-                            logger.debug('[suppressed] Exception ignored.', exc_info=True)
-                            pass
-                page_token = list_res.get("nextPageToken")
-                if not page_token:
-                    break
-        except Exception:
-            pass  # cleanup sweep is best-effort; never block the upload
+        # NO-DELETE POLICY: BackupSys never deletes files, so the former upfront
+        # sweep that removed pre-existing .gz files from the Google Drive run
+        # folder has been removed.
 
         # Build the iterable of files to upload.
         # If allowed_rel_paths is provided (populated from the backup snapshot),
@@ -2756,16 +3597,15 @@ def _download_remote_source(
     remote_path: str,
     sftp_cfg:   Optional[dict] = None,
     ftp_cfg:    Optional[dict] = None,
-    webdav_cfg: Optional[dict] = None,
     progress_cb=None,
 ) -> dict:
     """
     Download a remote source directory to a local temp directory so the backup
     engine can treat it as a plain local path.
 
-    source_type: "sftp" | "ftp" | "ftps" | "webdav"
+    source_type: "sftp" | "ftp" | "ftps"
     remote_path: path on the remote server (e.g. "/home/user/docs")
-    sftp_cfg / ftp_cfg / webdav_cfg: connection credentials dict.
+    sftp_cfg / ftp_cfg: connection credentials dict.
 
     Returns:
         {
@@ -2780,7 +3620,7 @@ def _download_remote_source(
 
     if not TRANSPORT_AVAILABLE:
         return {"ok": False, "temp_dir": None,
-                "error": "transport_utils not available (install paramiko / ftplib / webdavclient3 dependencies)"}
+                "error": "transport_utils not available (install paramiko / ftplib dependencies)"}
 
     temp_dir = tempfile.mkdtemp(prefix="backupsys_src_")
     try:
@@ -2788,9 +3628,6 @@ def _download_remote_source(
             result = download_from_sftp(remote_path, temp_dir, sftp_cfg or {}, progress_cb=progress_cb)
         elif source_type in ("ftp", "ftps"):
             result = download_from_ftp(remote_path, temp_dir, ftp_cfg or {}, progress_cb=progress_cb)
-        elif source_type == "webdav":
-            from transport_utils import download_from_webdav
-            result = download_from_webdav(remote_path, temp_dir, webdav_cfg or {}, progress_cb=progress_cb)
         else:
             shutil.rmtree(temp_dir, ignore_errors=True)
             return {"ok": False, "temp_dir": None,
@@ -2810,7 +3647,126 @@ def _download_remote_source(
         return {"ok": False, "temp_dir": None, "error": str(exc), "downloaded": 0}
 
 
-def run_backup(
+def _notify_run_outcome(result: dict, cloud_config: Optional[Dict],
+                        watch_name: str, watch_id: str, ts: str) -> None:
+    """Send the run's email / webhook notifications for ANY outcome.
+
+    These used to sit at the end of the success path of run_backup(), so a
+    backup that raised (status "failed") or was cancelled never reported
+    anything.  The outcome is now decided first and this is called once, after
+    the try/except/finally, whatever happened.  Every channel is isolated: one
+    broken channel can neither mask the backup result nor block the others.
+
+    NOTE: desktop_app.py manages its own email/webhook notifications and does
+    NOT pass email_config / webhook_url through cloud_config; these fire when
+    run_backup() is called directly (CLI script, tests) with a populated
+    cloud_config dict.
+    """
+    if not NOTIFICATIONS_AVAILABLE or not cloud_config:
+        return
+    outcome = _outcome_of(result)
+
+    # ── Email ──────────────────────────────────────────────────────────
+    try:
+        email_cfg = cloud_config.get("email_config") or {}
+        if email_cfg.get("enabled") and _should_notify(email_cfg, result):
+            subj, body = build_backup_email(result)
+            er = send_email_notification(email_cfg, subj, body)
+            if not er["ok"]:
+                logger.warning(f"[email] Notification failed: {er['error']}")
+    except Exception as e:
+        logger.warning(f"[email] Unexpected error sending notification: {e}")
+
+    # ── Webhook ────────────────────────────────────────────────────────
+    # Failures always go out; success only with webhook_on_success;
+    # cancelled only with webhook_on_cancel.
+    try:
+        url = cloud_config.get("webhook_url") or ""
+        if url:
+            send = (
+                (outcome == "success"   and cloud_config.get("webhook_on_success", False)) or
+                (outcome == "cancelled" and cloud_config.get("webhook_on_cancel", False)) or
+                outcome == "failed"
+            )
+            if send:
+                send_webhook_notification(url, {
+                    "event":        "backup_complete",
+                    "status":       result.get("status", "unknown"),
+                    "watch_name":   watch_name,
+                    "watch_id":     watch_id,
+                    "backup_id":    result.get("id"),
+                    "timestamp":    ts,
+                    "files_copied": result.get("files_copied", 0),
+                    "total_size":   result.get("total_size", "0 B"),
+                    "duration_s":   result.get("duration_s", 0),
+                    "error":        result.get("error"),
+                })
+    except Exception as e:
+        logger.warning(f"[webhook] Unexpected error sending notification: {e}")
+
+
+# ─── "a backup is running" flag ───────────────────────────────────────────────
+# The watcher's poll threads re-scan whole (UNC) shares every 15-60 s.  While a
+# backup is copying over the same link that competes with the copy, so they ask
+# is_backup_running() and skip their scan until the backup is done.
+#
+# The flag is deliberately process-wide: the slow resource is the shared network
+# link, so every watch's re-scan should yield, not just the one being backed up.
+# Safety net: a run that has been "active" longer than _BACKUP_FLAG_MAX_AGE_S is
+# ignored, so a hung backup can never keep the watcher paused forever.
+_BACKUP_FLAG_MAX_AGE_S = 12 * 3600
+_active_backups: dict = {}                 # token -> time.monotonic() at start
+_active_backups_lock = threading.Lock()
+
+
+def is_backup_running() -> bool:
+    """True while a run_backup() call that is not stale is in progress."""
+    now = time.monotonic()
+    with _active_backups_lock:
+        for tok in [t for t, t0 in _active_backups.items()
+                    if now - t0 > _BACKUP_FLAG_MAX_AGE_S]:
+            del _active_backups[tok]
+        return bool(_active_backups)
+
+
+class backup_running:
+    """Context manager: mark a backup as running for the duration of the block."""
+
+    def __enter__(self):
+        self._tok = object()
+        with _active_backups_lock:
+            _active_backups[self._tok] = time.monotonic()
+        return self
+
+    def __exit__(self, *exc):
+        with _active_backups_lock:
+            _active_backups.pop(self._tok, None)
+        return False
+
+
+def _run_user_hook(cmd: str) -> Tuple[int, str]:
+    """Run a user-supplied pre/post-backup shell command.  Never raises.
+
+    Returns ``(returncode, stderr_text)``; a command that could not be run at
+    all yields ``(-1, "<ExcType>: <message>")``.
+
+    The output is decoded with ``errors="replace"``.  Without it, a hook that
+    printed bytes the system code page cannot decode (typical: a script that
+    writes UTF-8 on a Japanese/cp932 Windows PC) made ``subprocess.run`` raise
+    UnicodeDecodeError.  For the POST hook that happened after the backup had
+    already succeeded and escaped run_backup(), so a finished backup was
+    reported as an error; for the PRE hook it escaped before the try-block
+    that cleans up the temporary remote-source download.
+    """
+    try:
+        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                              errors="replace", creationflags=_WIN_NO_WINDOW)
+        return proc.returncode, (proc.stderr or "")
+    except Exception as e:
+        return -1, f"{type(e).__name__}: {e}"
+
+
+def _run_backup_impl(
     source: str,
     destination: str,
     watch_id: str,
@@ -2837,11 +3793,11 @@ def run_backup(
     verify_after: bool = False,
     changed_paths: Optional[List[str]] = None,
     verify_remote_upload: bool = False,
-    source_type: str = "local",             # "local" | "sftp" | "ftp" | "webdav"
+    source_type: str = "local",             # "local" | "sftp" | "ftp"
     source_sftp_cfg:   Optional[Dict] = None,  # SFTP credentials when source_type="sftp"
     source_ftp_cfg:    Optional[Dict] = None,  # FTP  credentials when source_type="ftp"
-    source_webdav_cfg: Optional[Dict] = None,  # WebDAV credentials when source_type="webdav"
     force_robocopy: bool = False,  # override same-host UNC detection and always use robocopy
+    dest_scan_cb: Optional[Callable[[int, int], None]] = None,  # (files, folders) while the destination is listed
 ) -> dict:
     """
     Execute a backup from source → destination.
@@ -2919,20 +3875,19 @@ def run_backup(
     _resume_path   = dest_root / f"_resume_{watch_id}.json"
 
     # ── Remote source: download to a temp dir before processing ───────────────
-    # When source_type is "sftp", "ftp", or "webdav" we fetch the remote
+    # When source_type is "sftp" or "ftp" we fetch the remote
     # directory into a
     # local temp dir and then treat that temp dir as the backup source.  This
     # allows the rest of the engine (snapshot diffing, compression, encryption,
     # VSS, incremental logic) to work without any changes.
     _remote_source_temp: Optional[str] = None
-    if source_type in ("sftp", "ftp", "ftps", "webdav"):
+    if source_type in ("sftp", "ftp", "ftps"):
         logger.info(f"[remote-src] Downloading {source_type.upper()} source: {source}")
         _dl = _download_remote_source(
             source_type=source_type,
             remote_path=source,
             sftp_cfg=source_sftp_cfg,
             ftp_cfg=source_ftp_cfg,
-            webdav_cfg=source_webdav_cfg,
             progress_cb=scan_cb,
         )
         if not _dl["ok"]:
@@ -2942,12 +3897,25 @@ def run_backup(
         logger.info(f"[remote-src] Downloaded {_dl['downloaded']} file(s) to {_remote_source_temp}")
         source   = _remote_source_temp
         src_path = Path(source)
+        # The watcher's rows for a remote source ("remote_tick") only say "go
+        # and look"; their path is the REMOTE path.  The temp folder is a fresh
+        # download, so every file in it has to be compared with the previous
+        # snapshot - a changed-files scan would find nothing and return the old
+        # snapshot, i.e. no remote change would ever be backed up.
+        changed_paths = None
 
     # ── Pre-backup hook ────────────────────────────────────────────────────────
     if pre_backup_cmd:
-        _pre_cmd = subprocess.run(pre_backup_cmd, shell=True, capture_output=True, text=True, creationflags=_WIN_NO_WINDOW)
-        if _pre_cmd.returncode != 0:
-            return {"ok": False, "error": f"Pre-backup command failed (exit {_pre_cmd.returncode}): {_pre_cmd.stderr}"}
+        _pre_rc, _pre_err = _run_user_hook(pre_backup_cmd)
+        if _pre_rc != 0:
+            if _remote_source_temp:
+                try:
+                    _sh.rmtree(_remote_source_temp, ignore_errors=True)
+                except Exception:
+                    pass
+            result["error"] = f"Pre-backup command failed (exit {_pre_rc}): {_pre_err}"
+            result["ok"] = False
+            return result
 
     try:
         if not src_path.exists():
@@ -3020,7 +3988,10 @@ def run_backup(
         # Prevents scanning backup output dirs (e.g. 20240101_123456__name)
         # that were previously written into the watched source folder, and
         # also excludes the destination folder itself if it is inside the source.
-        _excl = list(exclude_patterns or [])
+        _excl, _excl_warn = normalize_exclude_patterns(exclude_patterns, source)
+        for _w in _excl_warn:
+            logger.warning(f"[backup] '{watch_name}': exclusion rule "
+                           f"{describe_exclude_problem(_w, source)}")
         _dest_nested_top = ""   # dest-inside-source top folder (e.g. "1"); "" if dest is outside source
 
         # ── Case 1 (CRITICAL): destination nested inside the LIVE source ────────
@@ -3042,20 +4013,22 @@ def run_backup(
             # backup copy the destination into itself.  Manual normalisation avoids
             # every one of those traps.
             def _norm_dir(p):
-                q = str(p).replace("/", "\\")
-                if q.startswith("\\\\?\\UNC\\"):    # \\?\UNC\server\share -> \\server\share
-                    q = "\\\\" + q[8:]
-                elif q.startswith("\\\\?\\"):       # \\?\D:\x -> D:\x
-                    q = q[4:]
+                q = str(p)
+                if os.name == "nt":
+                    q = q.replace("/", "\\")
+                    if q.startswith("\\\\?\\UNC\\"):    # \\?\UNC\server\share -> \\server\share
+                        q = "\\\\" + q[8:]
+                    elif q.startswith("\\\\?\\"):       # \\?\D:\x -> D:\x
+                        q = q[4:]
                 q = os.path.abspath(q)
                 if q.startswith("\\\\?\\"):         # abspath may re-add it
                     q = q[4:]
-                return os.path.normcase(q.rstrip("\\"))
+                return os.path.normcase(q.rstrip(os.sep))
             _src_n = _norm_dir(source)
             _dst_n = _norm_dir(destination)
-            if _dst_n == _src_n or _dst_n.startswith(_src_n + "\\"):
-                _rel = _dst_n[len(_src_n):].lstrip("\\")
-                _dest_nested_top = _rel.split("\\")[0] if _rel else ""
+            if _dst_n == _src_n or _dst_n.startswith(_src_n + os.sep):
+                _rel = _dst_n[len(_src_n):].lstrip(os.sep)
+                _dest_nested_top = _rel.split(os.sep)[0] if _rel else ""
                 if _dest_nested_top:
                     if _dest_nested_top not in _excl:
                         _excl.append(_dest_nested_top)
@@ -3070,8 +4043,10 @@ def run_backup(
         # directly inside the source folder.  Guarded separately so a failure here
         # can never disable the Case-1 exclusion above.  Uses the live source path.
         try:
-            import re as _re
-            _backup_dir_pat = _re.compile(r"^\d{8}_\d{6}")
+            # One shared rule (handlers.base) so the source watcher and this scan
+            # skip exactly the same folders: only real backup output
+            # (<timestamp>__<name>), never a user folder that merely starts with a date.
+            from handlers.base import STALE_BACKUP_DIR_RE as _backup_dir_pat
             for _child in Path(source).iterdir():
                 if (_child.is_dir() and _backup_dir_pat.match(_child.name)
                         and _child.name not in _excl):
@@ -3083,6 +4058,8 @@ def run_backup(
         except Exception:
             logger.debug('[suppressed] Case-2 stale-dir scan failed.', exc_info=True)
 
+        _scan_t0 = time.time()
+        _excl_stats: dict = {}
         new_snapshot = build_snapshot(
             _effective_source,
             previous=previous_snapshot,
@@ -3091,7 +4068,25 @@ def run_backup(
             cancel_event=cancel_event,
             changed_paths=changed_paths,
             skipped_symlinks=result["skipped_symlinks"],
+            excluded_stats=_excl_stats,
+            partial_ok=False,
         )
+
+        logger.info(
+            f"[backup] '{watch_name}': source scan finished - {len(new_snapshot)} "
+            f"file(s) in {time.time() - _scan_t0:.0f}s")
+        if _excl:
+            # Makes it visible whether the rules did anything (a rule that matches
+            # nothing used to fail silently).
+            if _excl_stats.get("files"):
+                logger.info(
+                    f"[backup] '{watch_name}': exclusion rules {_excl[:5]!r} skipped "
+                    f"{_excl_stats['files']} file(s), {_human_size(_excl_stats.get('bytes', 0))} "
+                    f"(e.g. {', '.join(_excl_stats.get('samples', []))})")
+            elif not changed_paths:      # a changed-files fast path does not walk the tree
+                logger.info(
+                    f"[backup] '{watch_name}': exclusion rules {_excl[:5]!r} matched "
+                    f"no files in the source")
 
         # ── Hard filter: drop the nested-destination subtree unconditionally ──
         # The _excl entry above goes through _is_excluded(), which switches to
@@ -3176,34 +4171,16 @@ def run_backup(
                                 _dest_index_inc[_c["path"]] = _dp.stat().st_size
                             except OSError:
                                 pass  # file absent from dest — will be queued for copy
-                    elif _same_host_inc:
-                        # Fast path: stat only files we care about, no full rglob
-                        for _rel_key in new_snapshot:
-                            if cancel_event is not None and cancel_event.is_set():
-                                raise InterruptedError("Backup cancelled by user")
-                            _dp = dest_root / _rel_key
-                            try:
-                                _dest_index_inc[_rel_key] = _dp.stat().st_size
-                            except OSError:
-                                pass  # file absent from dest — will be queued for copy
                     else:
-                        for _dp in dest_root.rglob("*"):
-                            if cancel_event is not None and cancel_event.is_set():
-                                raise InterruptedError("Backup cancelled by user")
-                            if not _dp.is_file() or _dp.is_symlink():
-                                continue
-                            try:
-                                _rel = str(_dp.relative_to(dest_root))
-                                _dest_index_inc[_rel] = _dp.stat().st_size
-                                # NOTE: scan_cb is intentionally NOT called here.
-                                # This is an internal destination scan (sync-mode
-                                # missing-file detection), not a source file discovery
-                                # scan.  Calling scan_cb here would make the UI show
-                                # "Scanning: <backup file>" during a preparation step,
-                                # hiding the real copy-phase progress from the user.
-                            except (OSError, ValueError):
-                                pass
-                except InterruptedError:
+                        # One directory listing per folder (not one stat() per
+                        # file) - see _index_dest_tree().
+                        _dest_index_inc = _index_dest_tree(
+                            dest_root, cancel_event,
+                            label=f"'{watch_name}' destination check",
+                            progress=dest_scan_cb)
+                except (InterruptedError, ScanStalledError):
+                    # A dead link must fail the run: carrying on would only
+                    # stall again in the copy phase.
                     raise
                 except Exception as _de:
                     logger.warning(
@@ -3220,10 +4197,19 @@ def run_backup(
                     # In sync mode the goal is destination == source; if the dest
                     # already has the file at the right size it is already correct —
                     # no need to re-copy 10 GB just because the mtime drifted 1 s.
+                    #
+                    # BUG-FIX: this size-only shortcut is ONLY safe where mtime is
+                    # known to be unreliable (UNC/SMB sources).  On a local source a
+                    # "modified" entry means the mtime really changed, and an edit
+                    # that keeps the file size identical (e.g. "flag=true" ->
+                    # "flag=fals", a fixed-size DB page, a toggled byte) was being
+                    # dropped here, leaving a STALE copy in the destination forever.
+                    # So for non-UNC sources "modified" entries are never filtered.
                     _before_filter = len(files_to_copy)
                     files_to_copy = [
                         c for c in files_to_copy
-                        if c["path"] not in _dest_index_inc
+                        if (c.get("type") == "modified" and not _unc_src)
+                        or c["path"] not in _dest_index_inc
                         or _dest_index_inc.get(c["path"], -1) != new_snapshot.get(c["path"], {}).get("size", -2)
                     ]
                     _filtered = _before_filter - len(files_to_copy)
@@ -3279,40 +4265,15 @@ def run_backup(
                 _src_host_fb  = _unc_host(str(src_path))
                 _same_host_fb = bool(_dest_host_fb and _dest_host_fb == _src_host_fb)
                 try:
-                    if _same_host_fb:
-                        # Fast path: stat only the files in the snapshot, no rglob
-                        for _rel_key in new_snapshot:
-                            if cancel_event is not None and cancel_event.is_set():
-                                raise InterruptedError("Backup cancelled by user")
-                            _dp = dest_root / _rel_key
-                            try:
-                                _st = _dp.stat()
-                                _dest_index[_rel_key] = (_st.st_size, _st.st_mtime)
-                                logger.debug(
-                                    f"[sync] '{watch_name}': dest pre-scan found '{_rel_key}' "
-                                    f"({_st.st_size:,} bytes)"
-                                )
-                            except OSError as _oserr:
-                                logger.debug(
-                                    f"[sync] '{watch_name}': dest pre-scan: '{_rel_key}' "
-                                    f"not found or not accessible ({_oserr}) — will copy"
-                                )
-                    else:
-                        for _dp in dest_root.rglob("*"):
-                            if cancel_event is not None and cancel_event.is_set():
-                                raise InterruptedError("Backup cancelled by user")
-                            if not _dp.is_file() or _dp.is_symlink():
-                                continue
-                            try:
-                                _rel = str(_dp.relative_to(dest_root))
-                                _st = _dp.stat()
-                                _dest_index[_rel] = (_st.st_size, _st.st_mtime)
-                                # NOTE: scan_cb intentionally omitted here — this is
-                                # an internal destination pre-scan for sync-mode
-                                # first-backup, not source file discovery.
-                            except (OSError, ValueError):
-                                pass
-                except InterruptedError:
+                    # One directory listing per folder (not one stat() per source
+                    # file) - see _index_dest_tree().
+                    _dest_index = _index_dest_tree(
+                        dest_root, cancel_event, with_mtime=True,
+                        label=f"'{watch_name}' destination pre-scan",
+                        progress=dest_scan_cb)
+                except (InterruptedError, ScanStalledError):
+                    # NOT "pre-scan failed -> full copy": that would re-copy the
+                    # whole share over a link that was just found to be dead.
                     raise
                 except Exception as _de:
                     logger.warning(f"[sync] '{watch_name}': destination pre-scan failed ({_de}) — falling back to full copy")
@@ -3545,9 +4506,18 @@ def run_backup(
 
         # ── Single-file source ──────────────────────────────
         if src_path.is_file():
+            class _SingleFileUpToDate(Exception):
+                pass
             try:
+                if total == 0:
+                    # Incremental run and the file is unchanged: nothing to copy
+                    # (this branch used to copy it on EVERY run, ignoring the
+                    # change list the directory branch honours).
+                    raise _SingleFileUpToDate()
                 if encrypt_key and CRYPTO_AVAILABLE:
-                    _files_written_hashes[src_path.name] = _encrypt_file(source, str(backup_dir / src_path.name), encrypt_key)
+                    _files_written_hashes[src_path.name] = _encrypt_file(source, str(backup_dir / src_path.name), encrypt_key,
+                                                                    cancel_event=cancel_event, pause_event=pause_event,
+                                                                    throttler=throttler)
                 elif compress_level > 0:
                     dest_gz = backup_dir / (src_path.name + '.gz')
                     _ensure_writable(dest_gz)
@@ -3592,6 +4562,8 @@ def run_backup(
                     except OSError:
                         pass
                 copied = 1
+            except _SingleFileUpToDate:
+                pass
             except (PermissionError, OSError) as e:
                 logger.warning(f"⚠ Could not copy {src_path.name}: {e}")
                 result["failed_files"].append({"path": src_path.name, "reason": str(e)})
@@ -3688,7 +4660,8 @@ def run_backup(
                     )
                     logger.info(
                         f"[robocopy-dir] '{watch_name}': using robocopy fast-path "
-                        f"(/MT:8 /J) — {_rc_label}"
+                        f"({'/J, ' if (not _is_same_host) or _RC_UNBUFFERED_SAME_HOST else 'buffered, '}"
+                        f"{len(files_to_copy)} file(s), {_human_size(total_bytes)}) — {_rc_label}"
                     )
                     backup_dir.mkdir(parents=True, exist_ok=True)
                     # Signal the UI immediately so it shows "Copying…" instead of
@@ -3720,6 +4693,7 @@ def run_backup(
                     # copies only the files that the sync-mode diff identified as missing.
                     _rc_files = files_to_copy if files_to_copy else None
 
+                    _rc_failed_entries: list = []
                     _rc_dir_ok, _rc_dir_files, _rc_dir_bytes = _robocopy_dir(
                         src=_src_str,
                         dst=str(backup_dir),
@@ -3729,57 +4703,127 @@ def run_backup(
                         total_bytes=total_bytes,
                         files_to_copy=_rc_files,
                         size_hints=files_to_copy,  # always pass for byte-accurate progress tracking
+                        failed_entries=_rc_failed_entries,
+                        unbuffered=(not _is_same_host) or _RC_UNBUFFERED_SAME_HOST,
                     )
-                    if _rc_dir_ok:
+                    # Partial success: some folders were copied, others failed.  Keep
+                    # what robocopy did and redo ONLY the failed files below, instead
+                    # of redoing the whole run with the slow Python loop.
+                    _rc_partial = (
+                        not _rc_dir_ok
+                        and bool(_rc_failed_entries)
+                        and len(_rc_failed_entries) < len(files_to_copy)
+                        and not (cancel_event is not None and cancel_event.is_set())
+                    )
+                    if _rc_dir_ok or _rc_partial:
+                        _failed_ids  = {id(_e) for _e in _rc_failed_entries}
+                        _done_entries = [_e for _e in files_to_copy if id(_e) not in _failed_ids]
                         # Use actual counts reported by robocopy stdout parser.
                         # When total==0 (scan returned empty / incomplete snapshot),
                         # _rc_dir_files captures the real number of files robocopy
                         # processed so the log shows the correct count instead of "0".
-                        _effective_copied = _rc_dir_files if _rc_dir_files > 0 else total
-                        _effective_bytes  = _rc_dir_bytes  if _rc_dir_bytes  > 0 else total_bytes
+                        if _rc_partial:
+                            _effective_copied = _rc_dir_files
+                            _effective_bytes  = _rc_dir_bytes
+                            logger.warning(
+                                f"[robocopy-dir] '{watch_name}': robocopy copied "
+                                f"{len(_done_entries)} file(s); {len(_rc_failed_entries)} file(s) "
+                                f"in failed folder(s) will be retried with the fallback copier"
+                            )
+                        else:
+                            _effective_copied = _rc_dir_files if _rc_dir_files > 0 else total
+                            _effective_bytes  = _rc_dir_bytes  if _rc_dir_bytes  > 0 else total_bytes
                         logger.info(
                             f"[robocopy-dir] '{watch_name}': robocopy completed successfully "
-                            f"({_effective_copied} file(s), {_human_size(_effective_bytes)}) — skipping post-copy "
-                            f"hash (hashes backfilled on next incremental run)"
+                            f"({_effective_copied} file(s), {_human_size(_effective_bytes)})"
                         )
                         # Post-copy hashing: compute hashes for files just written by robocopy
                         # so the returned snapshot contains real SHA-256 values even when
                         # the fast-path was used. This keeps incremental runs deterministic
                         # and avoids relying on a later backfill pass.
-                        for entry in files_to_copy:
-                            rel = entry["path"]
-                            dest_fp = backup_dir / rel
-                            try:
-                                h = hash_file(str(dest_fp))
-                            except Exception:
-                                h = ""
-                            _files_written_hashes[rel] = h
-                            if rel in new_snapshot and h:
-                                new_snapshot[rel]["hash"] = h
+                        # FIX (backup "freezes at 100% / Finalizing" on slow links):
+                        # this loop used to re-read EVERY copied file back from the
+                        # destination, one at a time, with no progress and no cancel
+                        # check.  On a 100 Mbps SMB link that is a second full copy's
+                        # worth of network time spent while the UI sits at 100%.
+                        #   * sync mode: the hashes are never used (no BACKUP.sha256 /
+                        #     MANIFEST is written, and diff_snapshots() falls back to
+                        #     size+mtime for empty hashes), so skip the pass entirely.
+                        #   * versioned mode: hashes feed BACKUP.sha256, so keep them,
+                        #     but hash in parallel, honour Cancel and log progress.
+                        if sync_mode:
+                            for entry in _done_entries:
+                                _files_written_hashes[entry["path"]] = ""
+                            logger.info(
+                                f"[robocopy-dir] '{watch_name}': sync mode - post-copy "
+                                f"hashing skipped for {len(_done_entries)} file(s)"
+                            )
+                        else:
+                            from concurrent.futures import ThreadPoolExecutor as _TPE
+                            _hash_total = len(_done_entries)
+                            _hash_done  = [0]
+                            _hash_t0    = time.time()
+                            _hash_last  = [_hash_t0]
+
+                            def _hash_one(_entry):
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise InterruptedError("Backup cancelled by user")
+                                _rel = _entry["path"]
+                                try:
+                                    _h = hash_file(str(backup_dir / _rel), cancel_event=cancel_event)
+                                except InterruptedError:
+                                    raise
+                                except Exception:
+                                    _h = ""
+                                return _rel, _h
+
+                            logger.info(
+                                f"[robocopy-dir] '{watch_name}': hashing {_hash_total} "
+                                f"copied file(s) for the integrity manifest"
+                            )
+                            with _TPE(max_workers=4) as _pool:
+                                for rel, h in _pool.map(_hash_one, _done_entries):
+                                    _files_written_hashes[rel] = h
+                                    if rel in new_snapshot and h:
+                                        new_snapshot[rel]["hash"] = h
+                                    _hash_done[0] += 1
+                                    if time.time() - _hash_last[0] >= 30:
+                                        _hash_last[0] = time.time()
+                                        logger.info(
+                                            f"[robocopy-dir] '{watch_name}': hashed "
+                                            f"{_hash_done[0]}/{_hash_total} file(s) "
+                                            f"({int(time.time() - _hash_t0)}s)"
+                                        )
                         copied     = _effective_copied
                         bytes_done = _effective_bytes
-                        if progress_cb:
-                            try:
-                                # FIX: emit bytes_done == total_bytes so the UI
-                                # formula produces pct=100 → "Finalizing…".
-                                # The dest-size poll caps at (total_bytes - 1) to
-                                # avoid a premature 100% flash mid-copy, but
-                                # robocopy has now fully returned — safe to emit
-                                # the true 100% here so the bar completes.
-                                _final_total = max(total_bytes, bytes_done) or 1
-                                progress_cb(copied, max(total, copied) or 1, "", _final_total, _final_total)
-                            except Exception:
-                                pass
-                        # Skip the per-file loop entirely
-                        files_to_copy = []
-                    else:
+                        if _rc_partial:
+                            # Hand only the failed files to the fallback copier below.
+                            files_to_copy = list(_rc_failed_entries)
+                        else:
+                            if progress_cb:
+                                try:
+                                    # FIX: emit bytes_done == total_bytes so the UI
+                                    # formula produces pct=100 → "Finalizing…".
+                                    # The dest-size poll caps at (total_bytes - 1) to
+                                    # avoid a premature 100% flash mid-copy, but
+                                    # robocopy has now fully returned — safe to emit
+                                    # the true 100% here so the bar completes.
+                                    _final_total = max(total_bytes, bytes_done) or 1
+                                    progress_cb(copied, max(total, copied) or 1, "", _final_total, _final_total)
+                                except Exception:
+                                    pass
+                            # Skip the per-file loop entirely
+                            files_to_copy = []
+                    if not _rc_dir_ok:
                         # If the user cancelled during robocopy, honour it immediately —
                         # do NOT fall through to the Python/parallel copy loop.
                         if cancel_event is not None and cancel_event.is_set():
                             raise InterruptedError("Backup cancelled by user")
                         logger.warning(
-                            f"[robocopy-dir] '{watch_name}': robocopy fast-path failed "
-                            f"— falling back to Python per-file copy loop"
+                            f"[robocopy-dir] '{watch_name}': robocopy fast-path "
+                            f"{'partly failed' if _rc_partial else 'failed'} "
+                            f"— falling back to Python per-file copy loop "
+                            f"for {len(files_to_copy)} file(s)"
                             + (" (parallel mode: 4 threads)" if _is_same_host and not encrypt_key and compress_level == 0 and not throttler else "")
                         )
                         # ── Parallel copy fast-path (UNC→UNC, no encrypt/compress/throttle) ──
@@ -3804,7 +4848,13 @@ def run_backup(
                             )
                             for entry in files_to_copy:
                                 if entry not in _pc_failed:
-                                    _files_written_hashes[entry["path"]] = ""
+                                    # Versioned mode: BACKUP.sha256 covers this file, and
+                                    # validate_backup() re-hashes it - an empty placeholder
+                                    # here made every such backup validate as corrupted.
+                                    _pc_h = "" if sync_mode else (hash_file(str(backup_dir / entry["path"])) or "")
+                                    _files_written_hashes[entry["path"]] = _pc_h
+                                    if _pc_h and entry["path"] in new_snapshot:
+                                        new_snapshot[entry["path"]]["hash"] = _pc_h
                             for entry in _pc_failed:
                                 result["failed_files"].append({
                                     "path":   entry["path"],
@@ -3870,7 +4920,15 @@ def run_backup(
                 #
                 # Not applied for encrypt/compress because the destination file
                 # format differs from the source (we cannot compare sizes).
-                if sync_mode and not encrypt_key and compress_level == 0:
+                # BUG-FIX: a size-only match must NOT skip a genuinely "modified"
+                # file on a local source (same-size edits would leave a stale copy).
+                # It stays valid for new files (seeding) and for UNC/SMB sources
+                # where mtime is unreliable.
+                _seed_ok = (
+                    entry.get("type") != "modified"
+                    or str(source).startswith("\\\\") or str(source).startswith("//")
+                )
+                if sync_mode and not encrypt_key and compress_level == 0 and _seed_ok:
                     if _dest_already_identical(src_file, dest_file):
                         # Seed-skip: dest already has same-size file — skip re-copy.
                         # Do NOT call hash_file(src_file) here: for network sources
@@ -3971,7 +5029,10 @@ def run_backup(
                                 pass
 
                         if encrypt_key and CRYPTO_AVAILABLE:
-                            _files_written_hashes[entry["path"]] = _encrypt_file(str(src_file), str(dest_file), encrypt_key)
+                            _files_written_hashes[entry["path"]] = _encrypt_file(
+                                str(src_file), str(dest_file), encrypt_key,
+                                cancel_event=cancel_event, pause_event=pause_event,
+                                throttler=throttler)
                         elif compress_level > 0:
                             dest_gz = Path(str(dest_file) + '.gz')
                             dest_gz.parent.mkdir(parents=True, exist_ok=True)
@@ -4231,15 +5292,33 @@ def run_backup(
                                         f"(src={_src_size}, dest={_dest_size}) — "
                                         f"file may have changed during backup or copy was truncated"
                                     )
-                                    # Remove the partial/mismatched destination file so it
-                                    # is not mistaken for a valid backup on the next run.
+                                    # NO-DELETE POLICY: BackupSys never deletes files.  Instead of
+                                    # removing the partial/mismatched destination file, rename it
+                                    # aside (non-destructive, unique name) so it is not mistaken
+                                    # for a valid backup on the next run.
+                                    _quarantined = None
                                     try:
-                                        Path(str(dest_file)).unlink(missing_ok=True)
+                                        _quarantined = f"{dest_file}.partial-{int(time.time())}"
+                                        _n = 0
+                                        while os.path.exists(_quarantined):
+                                            _n += 1
+                                            _quarantined = f"{dest_file}.partial-{int(time.time())}-{_n}"
+                                        os.rename(str(dest_file), _quarantined)
                                     except OSError as _ul_err:
-                                        logger.debug(f"[cleanup] Could not remove partial dest file: {_ul_err}")
+                                        _quarantined = None
+                                        logger.warning(f"[no-delete] Could not rename partial dest file aside: {_ul_err}")
+                                    if _quarantined and not sync_mode:
+                                        # The renamed partial stays in backup_dir and
+                                        # validate_backup() hashes it: record it too,
+                                        # otherwise BACKUP.sha256 never matches.
+                                        _files_written_hashes[
+                                            entry["path"] + _quarantined[len(str(dest_file)):]
+                                        ] = hash_file(_quarantined) or ""
                                     result["failed_files"].append({
                                         "path":   entry["path"],
-                                        "reason": f"Size mismatch after copy (expected {_src_size}, got {_dest_size}) — partial file removed",
+                                        "reason": f"Size mismatch after copy (expected {_src_size}, got {_dest_size}) — "
+                                                  + (f"partial file kept as {os.path.basename(_quarantined)}" if _quarantined
+                                                     else "partial file left in place (not deleted)"),
                                     })
                                     continue
                             except OSError as _st_err:
@@ -4269,6 +5348,11 @@ def run_backup(
                         else:
                             bytes_done += entry.get("size", 0)
 
+                    except InterruptedError:
+                        # A user cancel is an OSError subclass: without this it
+                        # was logged as "Skipped <file>", recorded as a failed
+                        # file, and the loop went on with the next file.
+                        raise
                     except (PermissionError, OSError) as e:
                         logger.warning(f"⚠ Skipped {entry['path']}: {e}")
                         result["failed_files"].append({
@@ -4315,6 +5399,24 @@ def run_backup(
                             logger.debug("[suppressed] Exception ignored near: try: |                             marker.touch() |                             ", exc_info=True)
                             pass
 
+        # ── Files that failed to copy must not look "backed up" ──────
+        # The caller stores new_snapshot as the baseline for the next
+        # incremental run (also after a "partial_failure").  A file that could
+        # not be copied but stayed in it - with the source's mtime/size - was
+        # "unchanged" next time and was never retried, so it was silently
+        # missing from every later backup.  Put back what the previous run
+        # knew about it (so it is seen as modified) or drop it (seen as added).
+        _failed_keys = {ff.get("path") for ff in result.get("failed_files", [])
+                        if isinstance(ff, dict) and ff.get("path")}
+        if _failed_keys:
+            _prev = previous_snapshot or {}
+            for _fk in _failed_keys:
+                if _fk in new_snapshot:
+                    if _fk in _prev:
+                        new_snapshot[_fk] = _prev[_fk]
+                    else:
+                        del new_snapshot[_fk]
+
         # ── Integrity hash ───────────────────
         # Build the directory hash from _files_written_hashes — the set of files
         # actually written to backup_dir during this run.  This is correct for
@@ -4333,11 +5435,12 @@ def run_backup(
             _bh = hashlib.sha256()
             _any_hash = False
             for _rel in sorted(_files_written_hashes.keys()):
-                _fhash = _files_written_hashes.get(_rel, "")
-                if _fhash:
-                    _bh.update(_rel.encode())
-                    _bh.update(_fhash.encode())
-                    _any_hash = True
+                # An unreadable file (hash "") is still hashed by validate_backup()
+                # as rel + "", so it must be part of the stored hash too.
+                _fhash = _files_written_hashes.get(_rel, "") or ""
+                _bh.update(_rel.encode())
+                _bh.update(_fhash.encode())
+                _any_hash = True
             # Fall back to full disk scan only when nothing was tracked at all
             # (e.g. every file failed to copy — extremely rare edge case).
             backup_hash = _bh.hexdigest() if _any_hash else hash_directory(str(backup_dir))
@@ -4348,9 +5451,9 @@ def run_backup(
         if not sync_mode:
             hash_file_path = backup_dir / "BACKUP.sha256"
             try:
-                with open(hash_file_path, "w") as f:
+                with open(hash_file_path, "w", encoding="utf-8") as f:
                     f.write(f"{backup_hash}  {backup_dir.name}\n")
-                with open(hash_file_path) as f:
+                with open(hash_file_path, encoding="utf-8") as f:
                     stored = f.read().split()[0]
                     if stored != backup_hash:
                         raise RuntimeError("BACKUP.sha256 hash mismatch after write")
@@ -4372,15 +5475,22 @@ def run_backup(
         # and it reports 0 when nothing was copied (empty written set) — the two
         # cases the byte counter was meant to handle.
         def _written_dest_bytes() -> int:
-            _tot = 0
-            for _wrel in _files_written_hashes:
-                if _wrel.endswith(".DELETED"):
-                    continue  # deletion tombstones are markers, not payload
+            # FIX: this used to stat every written file one by one; on a share with
+            # tens of thousands of files over SMB that is minutes of silent
+            # "Finalizing...".  Stat in parallel instead (same result).
+            _rels = [r for r in _files_written_hashes if not r.endswith(".DELETED")]
+            # (deletion tombstones are markers, not payload)
+
+            def _sz(_wrel):
                 try:
-                    _tot += (backup_dir / _wrel).stat().st_size
+                    return (backup_dir / _wrel).stat().st_size
                 except OSError:
-                    pass
-            return _tot
+                    return 0
+            if len(_rels) < 200:
+                return sum(_sz(r) for r in _rels)
+            from concurrent.futures import ThreadPoolExecutor as _TPE2
+            with _TPE2(max_workers=8) as _p2:
+                return sum(_p2.map(_sz, _rels))
 
         if compress_level > 0:
             total_size = _safe_size(str(backup_dir))
@@ -4402,7 +5512,7 @@ def run_backup(
                 compression_ratio = round((1 - actual_size / uncompressed_est) * 100, 1)
 
         # ── Remote destination upload ──────────────────────────────────────────
-        # Handles multiple destinations: cloud (GDrive), sftp, ftp, https, webdav.
+        # Handles multiple destinations: cloud (GDrive), sftp, ftp, https.
         def _upload_to_destination(backup_dir_path: str, dest_config: dict, progress_cb, allowed_rel_paths=None) -> dict:
             """Upload backup to a single destination."""
             dest_type = dest_config.get("_dest_type", "")
@@ -4425,10 +5535,6 @@ def run_backup(
             elif dest_type == "https" and TRANSPORT_AVAILABLE:
                 https_cfg = dest_config.get("https_config") or dest_config
                 return upload_to_https(backup_dir_path, https_cfg, progress_cb=progress_cb)
-            elif dest_type == "webdav" and TRANSPORT_AVAILABLE:
-                from transport_utils import upload_to_webdav
-                webdav_cfg = dest_config.get("webdav_config") or dest_config
-                return upload_to_webdav(backup_dir_path, webdav_cfg, progress_cb=progress_cb)
             elif dest_type == "rclone" and TRANSPORT_AVAILABLE:
                 rclone_cfg = dest_config.get("rclone_config") or dest_config
                 return upload_to_rclone(backup_dir_path, rclone_cfg, progress_cb=progress_cb)
@@ -4455,7 +5561,11 @@ def run_backup(
         # from a different tool) from being mirrored to GDrive.
         _backup_rel_paths: Optional[set] = None
         if new_snapshot:
-            if compress_level > 0:
+            # Encryption wins over compression in the copy phase (the file is
+            # written under its plain name, no ".gz"), so only add the suffix
+            # when the files really were gzipped.  Otherwise the allow-list
+            # matched nothing and nothing was uploaded for encrypt + compress.
+            if compress_level > 0 and not (encrypt_key and CRYPTO_AVAILABLE):
                 _backup_rel_paths = {k + ".gz" for k in new_snapshot.keys()}
             else:
                 _backup_rel_paths = set(new_snapshot.keys())
@@ -4521,14 +5631,6 @@ def run_backup(
                 cloud_upload_result = upload_to_https(str(backup_dir), https_cfg,
                                                       progress_cb=_upload_progress)
 
-            elif _dest_type == "webdav" and TRANSPORT_AVAILABLE:
-                from transport_utils import upload_to_webdav
-                webdav_cfg = (cloud_config or {}).get("webdav_config") or cloud_config or {}
-                logger.info(f"📡 Uploading backup via WebDAV: {watch_name}")
-                cloud_upload_result = upload_to_webdav(str(backup_dir), webdav_cfg,
-                                                       progress_cb=_upload_progress,
-                                                       verify=verify_remote_upload)
-
             elif _dest_type == "rclone" and TRANSPORT_AVAILABLE:
                 rclone_cfg = (cloud_config or {}).get("rclone_config") or cloud_config or {}
                 logger.info(f"📡 Uploading backup via rclone: {watch_name}")
@@ -4545,7 +5647,12 @@ def run_backup(
             else:
                 logger.info(f"☁ Remote upload complete ({res.get('dest_type', '?')}): {res.get('uploaded', '?')} files uploaded")
                 # Surface post-upload checksum warnings
-                warn_list = res.get("warnings") or res.get("verify_warnings", [])
+                warn_list = list(res.get("warnings") or res.get("verify_warnings") or [])
+                # upload_to_sftp / upload_to_ftp report "N file(s) may not have
+                # uploaded" in the singular key; it was never surfaced, so a
+                # partly failed upload looked like a clean one.
+                if res.get("warning"):
+                    warn_list.insert(0, res["warning"])
                 if warn_list:
                     for w_msg in warn_list:
                         logger.warning(f"⚠ Remote verify ({res.get('dest_type', '?')}): {w_msg}")
@@ -4633,7 +5740,7 @@ def run_backup(
                     enc_path.write_bytes(enc_blob)
                 except Exception as _enc_err:
                     logger.warning("Could not encrypt MANIFEST — falling back to plaintext: %s", _enc_err)
-                    with open(manifest_path, "w") as f:
+                    with open(manifest_path, "w", encoding="utf-8") as f:
                         json.dump(manifest, f, indent=2)
                 else:
                     # Write a lightweight stub so BackupIndex (and old clients)
@@ -4651,15 +5758,15 @@ def run_backup(
                         "Sensitive fields (file paths, per-file hashes) are stored "
                         "in MANIFEST.json.enc — decrypt with the watch encryption key."
                     )
-                    with open(manifest_path, "w") as f:
+                    with open(manifest_path, "w", encoding="utf-8") as f:
                         json.dump(stub, f, indent=2)
             else:
-                with open(manifest_path, "w") as f:
+                with open(manifest_path, "w", encoding="utf-8") as f:
                     json.dump(manifest, f, indent=2)
 
             # Verify MANIFEST (always check the plaintext file — stub or full)
             try:
-                with open(manifest_path) as f:
+                with open(manifest_path, encoding="utf-8") as f:
                     json.load(f)
             except (json.JSONDecodeError, IOError) as e:
                 raise RuntimeError(f"MANIFEST.json was not written correctly — backup is corrupted: {e}")
@@ -4705,50 +5812,6 @@ def run_backup(
             + (" | compressed" if compress else "")
         )
 
-        # ── Email notification ─────────────────────────────────────────────
-        # NOTE: desktop_app.py manages its own email/webhook notifications and
-        # does NOT pass email_config or dest_* through cloud_config here.
-        # These blocks fire only when run_backup() is called directly from a
-        # CLI script or test harness with a fully-populated cloud_config dict.
-        _email_cfg   = (cloud_config or {}).get("email_config", {})
-        _webhook_url = (cloud_config or {}).get("webhook_url", "")
-        _webhook_ok  = (cloud_config or {}).get("webhook_on_success", False)
-
-        if _email_cfg and _email_cfg.get("enabled") and NOTIFICATIONS_AVAILABLE:
-            _success = result["status"] == "success"
-            _should_email = (
-                (_success     and _email_cfg.get("notify_on_success", False)) or
-                (not _success and _email_cfg.get("notify_on_failure", True))
-            )
-            if _should_email:
-                try:
-                    _subj, _body = build_backup_email(result)
-                    _er = send_email_notification(_email_cfg, _subj, _body)
-                    if not _er["ok"]:
-                        logger.warning(f"[email] Notification failed: {_er['error']}")
-                except Exception as _ne:
-                    logger.warning(f"[email] Unexpected error sending notification: {_ne}")
-
-        # ── Webhook notification ───────────────────────────────────────────
-        if _webhook_url and NOTIFICATIONS_AVAILABLE:
-            _success = result["status"] == "success"
-            if not _success or _webhook_ok:
-                try:
-                    send_webhook_notification(_webhook_url, {
-                        "event":        "backup_complete",
-                        "status":       result.get("status", "unknown"),
-                        "watch_name":   watch_name,
-                        "watch_id":     watch_id,
-                        "backup_id":    result.get("id"),
-                        "timestamp":    ts,
-                        "files_copied": result.get("files_copied", 0),
-                        "total_size":   result.get("total_size", "0 B"),
-                        "duration_s":   result.get("duration_s", 0),
-                        "error":        result.get("error"),
-                    })
-                except Exception as _we:
-                    logger.warning(f"[webhook] Unexpected error sending notification: {_we}")
-
     except InterruptedError:
         result["error"]      = "Backup cancelled by user"
         result["status"]     = "cancelled"
@@ -4789,8 +5852,8 @@ def run_backup(
                 logger.debug('[suppressed] Exception ignored.', exc_info=True)
                 pass
         elif backup_dir is not None and Path(backup_dir).exists():
-            shutil.rmtree(str(backup_dir), ignore_errors=True)
-            logger.info(f"🗑 Removed partial backup dir after failure: {backup_dir}")
+            # NO-DELETE POLICY: BackupSys never deletes files — keep the partial folder.
+            logger.warning(f"[no-delete] Backup failed; partial backup folder kept (not deleted): {backup_dir}")
 
     finally:
         # Always clean up the VSS shadow copy, even on success or exception.
@@ -4814,37 +5877,42 @@ def run_backup(
                 pass
         _backup_index.invalidate(destination)
 
+    # ── Notifications (all outcomes: success / failed / cancelled) ─────────────
+    _notify_run_outcome(result, cloud_config, watch_name, watch_id, ts)
+
     # ── Post-backup hook ───────────────────────────────────────────────────────
     if post_backup_cmd:
-        result_cmd = subprocess.run(post_backup_cmd, shell=True, capture_output=True, text=True, creationflags=_WIN_NO_WINDOW)
-        if result_cmd.returncode != 0:
-            logger.warning(f"Post-backup command failed (exit {result_cmd.returncode}): {result_cmd.stderr}")
+        _post_rc, _post_err = _run_user_hook(post_backup_cmd)
+        if _post_rc != 0:
+            logger.warning(f"Post-backup command failed (exit {_post_rc}): {_post_err}")
 
-    # ── Post-backup verification (test-restore to temp) ─────────────────────
+    # ── Post-backup verification (re-hash the finished backup) ──────────────
     result["verify_errors"] = []
     result["verify_ok"]     = None
     result["verify_report"] = None
     if verify_after and result.get("status") == "success":
         try:
-            logger.info(f"[verify] Starting test-restore verification for '{watch_name}'…")
-            vr = verify_restore_integrity(
-                backup_dir   = result.get("backup_dir", str(backup_dir)),
-                encrypt_key  = encrypt_key,
-                progress_cb  = progress_cb,
-            )
-            result["verify_ok"]     = vr["ok"]
-            result["verify_errors"] = vr["corrupted_files"] + vr["missing_files"]
+            logger.info(f"[verify] Starting integrity verification for '{watch_name}'…")
+            _vt0 = time.time()
+            vr = validate_backup(result.get("backup_dir", str(backup_dir)))
+            vr["duration_s"] = round(time.time() - _vt0, 2)
+            _v_ok = bool(vr.get("valid")) and bool(vr.get("manifest_ok", True))
+            _v_errs = list(vr.get("corrupted_files", [])) + list(vr.get("missing_files", []))
+            if not _v_ok and not _v_errs and vr.get("error"):
+                _v_errs = [str(vr["error"])]
+            result["verify_ok"]     = _v_ok
+            result["verify_errors"] = _v_errs
             result["verify_report"] = vr
-            if vr["ok"]:
+            if _v_ok:
                 logger.info(
-                    f"[verify] ✅ '{watch_name}': {vr['files_verified']} file(s) verified, "
-                    f"{vr['files_skipped']} existence-checked in {vr['duration_s']}s"
+                    f"[verify] ✅ '{watch_name}': backup integrity verified "
+                    f"in {vr['duration_s']}s"
                 )
             else:
                 logger.warning(
                     f"[verify] ⚠ '{watch_name}': verification failed — "
-                    f"{vr['files_failed']} file(s) corrupt/missing "
-                    f"({len(vr['restore_errors'])} restore errors); "
+                    f"{len(vr.get('corrupted_files', []))} corrupt, "
+                    f"{len(vr.get('missing_files', []))} missing; "
                     f"error={vr.get('error')}"
                 )
         except Exception as _ve:
@@ -4852,6 +5920,16 @@ def run_backup(
             result["verify_ok"]     = False
 
     return result
+
+
+import functools as _functools
+
+
+@_functools.wraps(_run_backup_impl)
+def run_backup(*args, **kwargs):
+    """Run one backup (see _run_backup_impl) and flag it as running meanwhile."""
+    with backup_running():
+        return _run_backup_impl(*args, **kwargs)
 
 
 def export_backup_zip(backup_dir: str, tmp_dir: str) -> dict:
@@ -4868,343 +5946,6 @@ def export_backup_zip(backup_dir: str, tmp_dir: str) -> dict:
         return {"ok": True, "path": str(zip_path), "filename": f"{name}.zip"}
     except Exception as e:
         return {"ok": False, "error": str(e)}
-
-# ─── Restore ──────────────────────────────────────────────────────────────────
-
-def restore_backup(backup_dir: str, target_path: str, incremental_only: bool = False,
-                   encrypt_key: str = None, progress_cb=None, overwrite: bool = True,
-                   remote_type: str = None, remote_cfg: dict = None) -> dict:
-    """Restore files from a backup directory back to target_path.
-
-    When backup_dir resides on a remote destination (WebDAV, rclone, SFTP,
-    FTP, or Google Drive) pass remote_type + remote_cfg and restore_backup() will
-    download the store to a local temp directory before restoring, then clean up.
-
-    Args:
-        backup_dir: Path to the backup directory (local, or remote path when
-                    remote_type is set — e.g. the share sub-path for WebDAV).
-        target_path: Path where files should be restored.
-        incremental_only: If True, only restore files that don't already exist at target.
-        encrypt_key: Fernet key for decryption.
-        progress_cb: Optional callback(restored_count, total_files, filename).
-        overwrite: If True, overwrite existing files; if False, skip them.
-        remote_type: One of "sftp"|"ftp"|"ftps"|"webdav"|"rclone"|"gdrive".
-                     When set, backup_dir is treated as the remote path.
-        remote_cfg: Credentials / config dict matching remote_type.
-    """
-    import gzip as _gz
-
-    # ── Optional: download from a remote destination before restoring ──────────
-    _restore_temp_dir: Optional[str] = None
-    if remote_type:
-        import tempfile, shutil as _sh2
-        _restore_temp_dir = tempfile.mkdtemp(prefix="backupsys_restore_")
-        cfg = remote_cfg or {}
-        try:
-            if remote_type in ("sftp", "ftps"):
-                _dl = download_from_sftp(backup_dir, _restore_temp_dir, cfg)
-            elif remote_type in ("ftp",):
-                _dl = download_from_ftp(backup_dir, _restore_temp_dir, cfg)
-            elif remote_type == "webdav":
-                from transport_utils import download_from_webdav
-                _dl = download_from_webdav(backup_dir, _restore_temp_dir, cfg)
-            elif remote_type == "rclone":
-                from transport_utils import download_from_rclone
-                _dl = download_from_rclone(backup_dir, _restore_temp_dir, cfg)
-            elif remote_type == "https":
-                from transport_utils import download_from_https
-                _dl = download_from_https(backup_dir, _restore_temp_dir, cfg)
-            elif remote_type == "gdrive":
-                _dl = download_from_gdrive(cfg, _restore_temp_dir)
-                if _dl.get("ok"):
-                    _dl["status"] = "ok"
-            else:
-                _sh2.rmtree(_restore_temp_dir, ignore_errors=True)
-                return {"ok": False, "files_restored": 0, "skipped": 0, "errors": [],
-                        "error": f"Unsupported remote_type for restore: {remote_type!r}"}
-            if _dl.get("status") != "ok":
-                _sh2.rmtree(_restore_temp_dir, ignore_errors=True)
-                return {"ok": False, "files_restored": 0, "skipped": 0, "errors": [],
-                        "error": f"Failed to download backup from {remote_type}: {_dl.get('error')}"}
-            backup_dir = _restore_temp_dir  # restore from the local copy
-        except Exception as _dl_err:
-            _sh2.rmtree(_restore_temp_dir, ignore_errors=True)
-            return {"ok": False, "files_restored": 0, "skipped": 0, "errors": [],
-                    "error": f"Remote download error: {_dl_err}"}
-
-    backup_dir  = _fix_path(backup_dir)
-    target_path = _fix_path(target_path)
-
-    bd = Path(backup_dir)
-    tp = Path(target_path)
-
-    result: dict = {
-        "ok":             False,
-        "files_restored": 0,
-        "skipped":        0,
-        "errors":         [],
-        "error":          None,
-    }
-
-    try:
-        manifest_p = bd / "MANIFEST.json"
-        enc_p      = bd / "MANIFEST.json.enc"
-
-        # Prefer the encrypted manifest when we have a key — it contains the
-        # full snapshot and changes lists needed for a faithful restore.
-        if encrypt_key and CRYPTO_AVAILABLE and enc_p.exists():
-            try:
-                manifest = json.loads(_decrypt_bytes(enc_p.read_bytes(), encrypt_key))
-            except Exception as _dec_err:
-                # Encrypted manifest decryption failed — this almost certainly means the
-                # wrong key was supplied.  Do NOT fall back to the plaintext stub: the
-                # stub intentionally omits 'changes' (for security), so a silent fallback
-                # would appear to succeed while restoring nothing.  Fail loudly instead.
-                logger.warning(
-                    "Could not decrypt MANIFEST.json.enc (%s); wrong key or corrupted manifest",
-                    _dec_err,
-                )
-                result["error"] = (
-                    "MANIFEST.json.enc decryption failed — "
-                    "wrong encryption key or corrupted manifest"
-                )
-                result["errors"].append(result["error"])
-                return result
-        elif manifest_p.exists():
-            try:
-                with open(manifest_p) as f:
-                    manifest = json.load(f)
-            except json.JSONDecodeError:
-                result["error"] = "MANIFEST.json is corrupted (invalid JSON) — cannot restore"
-                return result
-            except Exception as e:
-                result["error"] = f"Could not read MANIFEST.json: {e}"
-                return result
-        else:
-            result["error"] = "MANIFEST.json not found — cannot restore"
-            return result
-
-        tp.mkdir(parents=True, exist_ok=True)
-        restored = 0
-        skipped  = 0
-        snap     = manifest.get("snapshot", {})  # per-file hashes for integrity check
-        total_files = len([e for e in manifest.get("changes", []) if e.get("type") in ("added", "modified")])
-
-        for entry in manifest.get("changes", []):
-            etype = entry.get("type")
-            rel   = entry.get("path", "")
-
-            if etype in ("added", "modified"):
-                src_file = bd / rel
-                gz_file  = bd / (rel + '.gz')
-                dst_file = tp / rel
-
-                # ── NEW: Skip if not overwrite and file already exists ──
-                if not overwrite and dst_file.exists():
-                    skipped += 1
-                    continue
-
-                if not src_file.exists() and gz_file.exists():
-                    # Compressed backup — decompress on restore
-                    try:
-                        dst_file.parent.mkdir(parents=True, exist_ok=True)
-                        with _gz.open(str(gz_file), 'rb') as f_in, open(str(dst_file), 'wb') as f_out:
-                            shutil.copyfileobj(f_in, f_out)
-                        restored += 1
-                        if progress_cb:
-                            try:
-                                progress_cb(restored, total_files, rel)
-                            except Exception:
-                                logger.debug("[suppressed] Exception ignored near: restored += 1 |                         if progress_cb: |                       ", exc_info=True)
-                                pass
-                    except Exception as e:
-                        result["errors"].append(f"{rel}: {e}")
-
-                elif src_file.exists():  # ← updated
-                    try:
-                        dst_file.parent.mkdir(parents=True, exist_ok=True)
-                        if encrypt_key and CRYPTO_AVAILABLE:
-                            _decrypt_file(str(src_file), str(dst_file), encrypt_key)
-                        else:
-                            shutil.copy2(str(src_file), str(dst_file))
-
-                        # ── Post-restore integrity check ──────────────────
-                        # Verify restored file hash matches the original
-                        # snapshot entry (skipped for encrypted/compressed
-                        # files since their hash would differ).
-                        if not encrypt_key and not gz_file.exists():
-                            expected_hash = snap.get(rel, {}).get("hash", "")
-                            if expected_hash:
-                                actual_hash = hash_file(str(dst_file))
-                                if actual_hash and actual_hash != expected_hash:
-                                    result["errors"].append(
-                                        f"{rel}: hash mismatch after restore "
-                                        f"(expected {expected_hash[:8]}…, "
-                                        f"got {actual_hash[:8]}…)"
-                                    )
-                                    logger.warning(
-                                        f"[restore] ⚠ Hash mismatch for {rel} — "
-                                        "file may be corrupted in the backup"
-                                    )
-                                    continue  # don't count as successfully restored
-
-                        restored += 1
-                        if progress_cb:
-                            try:
-                                progress_cb(restored, total_files, rel)
-                            except Exception:
-                                logger.debug("[suppressed] Exception ignored near: restored += 1 |                         if progress_cb: |                       ", exc_info=True)
-                                pass
-                    except Exception as e:
-                        result["errors"].append(f"{rel}: {e}")
-
-                else:
-                    skipped += 1
-
-            elif etype == "deleted":
-                dst_file = tp / rel
-                if dst_file.exists():
-                    try:
-                        dst_file.unlink()
-                    except Exception:
-                        logger.debug("[suppressed] Exception ignored near: dst_file = tp / rel |                 if dst_file.exists(): |                   ", exc_info=True)
-                        pass
-
-        result["ok"]             = True
-        result["files_restored"] = restored
-        result["skipped"]        = skipped
-
-    except Exception as e:
-        result["error"] = str(e)
-
-    # Clean up the temp dir we created for a remote download (if any)
-    if _restore_temp_dir:
-        import shutil as _sh3
-        _sh3.rmtree(_restore_temp_dir, ignore_errors=True)
-
-    return result
-
-
-def restore_full_chain(
-    destination: str,
-    watch_id: str,
-    target_path: str,
-    up_to_backup_id: Optional[str] = None,
-    encrypt_key: Optional[str] = None,
-    progress_cb: Optional[Callable[[int, int, str], None]] = None,
-    overwrite: bool = True,
-) -> dict:
-    """
-    Restore the FULL incremental chain for a watch to target_path.
-
-    Unlike restore_backup() which only restores a single snapshot delta,
-    this function replays every incremental backup in chronological order
-    (oldest → newest) so the target directory ends up in the exact state
-    it was in at the chosen point in time.
-
-    Args:
-        destination:      The backup root directory (cfg["destination"]).
-        watch_id:         ID of the watch to restore.
-        target_path:      Where to write the restored files.
-        up_to_backup_id:  Stop after this backup ID (inclusive). If None,
-                          restores up to the most recent backup.
-        encrypt_key:      Fernet key to decrypt encrypted backups.
-        progress_cb:      Optional progress(step, total_steps, label) callback.
-        overwrite:        If True, overwrite existing files; if False, skip them.
-
-    Returns a dict:
-        ok, files_restored, steps_applied, skipped, errors, error
-    """
-    result: dict = {
-        "ok": False,
-        "files_restored": 0,
-        "steps_applied": 0,
-        "skipped": 0,
-        "errors": [],
-        "error": None,
-    }
-
-    try:
-        # All backups for this watch, newest-first from the index
-        all_backups = list_backups(destination, watch_id)
-        if not all_backups:
-            result["error"] = f"No backups found for watch {watch_id}"
-            return result
-
-        # Reverse to chronological order (oldest first)
-        chain = list(reversed(all_backups))
-
-        # Trim chain to up_to_backup_id if specified
-        if up_to_backup_id:
-            trimmed = []
-            for b in chain:
-                trimmed.append(b)
-                if b.get("backup_id") == up_to_backup_id:
-                    break
-            else:
-                result["error"] = f"backup_id '{up_to_backup_id}' not found in chain"
-                return result
-            chain = trimmed
-
-        total_steps = len(chain)
-        Path(target_path).mkdir(parents=True, exist_ok=True)
-
-        for step_idx, backup_meta in enumerate(chain):
-            backup_dir = backup_meta.get("backup_dir", "")
-            bid        = backup_meta.get("backup_id", "?")
-            ts         = backup_meta.get("timestamp", "")
-
-            if not backup_dir or not Path(backup_dir).exists():
-                result["errors"].append(f"Step {step_idx + 1}: backup dir missing ({backup_dir})")
-                continue
-
-            if progress_cb:
-                try:
-                    progress_cb(step_idx + 1, total_steps, f"Applying {ts[:19]} ({bid[:8]}…)")
-                except Exception:
-                    logger.debug("[suppressed] Exception ignored near: if progress_cb: |                 try: |                     progress_cb(step_id", exc_info=True)
-                    pass
-
-            step_result = restore_backup(
-                backup_dir=backup_dir,
-                target_path=target_path,
-                encrypt_key=encrypt_key,
-                overwrite=overwrite,
-            )
-
-            result["files_restored"] += step_result.get("files_restored", 0)
-            result["skipped"]        += step_result.get("skipped", 0)
-            result["errors"].extend(step_result.get("errors", []))
-            result["steps_applied"]  += 1
-
-            # Apply deletion markers written by run_backup().
-            # restore_backup() already handles etype=="deleted" entries in
-            # the manifest changes list, but only removes files that *exist*
-            # at target_path.  Walking the .DELETED markers on disk as well
-            # ensures files restored by an earlier chain step (which weren't
-            # present at the time of this step's backup) are correctly removed.
-            _bd_path = Path(backup_dir)
-            for marker in _bd_path.rglob("*.DELETED"):
-                rel = str(marker.relative_to(_bd_path))
-                original_rel = rel[: -len(".DELETED")]  # strip marker suffix
-                target_file  = Path(target_path) / original_rel
-                if target_file.exists():
-                    try:
-                        target_file.unlink()
-                    except Exception as _de:
-                        result["errors"].append(f"delete {original_rel}: {_de}")
-
-        result["ok"] = result["steps_applied"] > 0
-        if not result["ok"] and not result["error"]:
-            result["error"] = "No backup steps could be applied"
-
-    except Exception as e:
-        import traceback
-        result["error"] = str(e)
-        logger.error(f"[restore_chain] Failed: {e}\n{traceback.format_exc()}")
-
-    return result
-
 
 # ─── Backup size estimator ─────────────────────────────────────────────────────
 
@@ -5251,7 +5992,7 @@ def estimate_backup_size(
             result["error"] = f"Source not found: {source}"
             return result
 
-        excl = list(exclude_patterns or [])
+        excl, _ = normalize_exclude_patterns(exclude_patterns, source)
         max_bytes = int(max_file_size_mb * 1024 * 1024) if max_file_size_mb > 0 else 0
 
         # Build current file → mtime/size map without full hashing (fast)
@@ -5260,25 +6001,46 @@ def estimate_backup_size(
             st = src.stat()
             current[src.name] = {"mtime": st.st_mtime, "size": st.st_size}
         else:
-            for fp in src.rglob("*"):
+            # os.scandir walk instead of Path.rglob + is_file() + stat(): on Windows
+            # the DirEntry carries the size/mtime from the directory listing, so
+            # this costs one request per FOLDER instead of two per FILE (the old
+            # walk did a network round trip per file on SMB shares).
+            _stack = [(str(src), "")]
+            while _stack:
+                _dir, _prefix = _stack.pop()
                 if cancel_event and cancel_event.is_set():
                     result["error"] = "Cancelled"
                     return result
-                if not fp.is_file():
-                    continue
-                rel = str(fp.relative_to(src))
-                if _is_excluded(rel, fp, excl):
-                    result["skipped_files"] += 1
-                    continue
                 try:
-                    st = fp.stat()
+                    with os.scandir(_dir) as _it:
+                        _entries = list(_it)
                 except OSError:
-                    result["skipped_files"] += 1
                     continue
-                if max_bytes and st.st_size > max_bytes:
-                    result["skipped_files"] += 1
-                    continue
-                current[rel] = {"mtime": st.st_mtime, "size": st.st_size}
+                for _e in _entries:
+                    if cancel_event and cancel_event.is_set():
+                        result["error"] = "Cancelled"
+                        return result
+                    rel = _prefix + _e.name
+                    try:
+                        if _e.is_dir(follow_symlinks=False):
+                            _stack.append((_e.path, rel + os.sep))
+                            continue
+                        if not _e.is_file():
+                            continue
+                    except OSError:
+                        continue
+                    if _is_excluded(rel, Path(_e.path), excl):
+                        result["skipped_files"] += 1
+                        continue
+                    try:
+                        st = _e.stat()
+                    except OSError:
+                        result["skipped_files"] += 1
+                        continue
+                    if max_bytes and st.st_size > max_bytes:
+                        result["skipped_files"] += 1
+                        continue
+                    current[rel] = {"mtime": st.st_mtime, "size": st.st_size}
 
         if previous_snapshot:
             prev = previous_snapshot
@@ -5304,206 +6066,6 @@ def estimate_backup_size(
 
     except Exception as exc:
         result["error"] = str(exc)
-
-    return result
-
-
-# ─── Restore Verification ─────────────────────────────────────────────────────
-
-def verify_restore_integrity(
-    backup_dir: str,
-    encrypt_key: Optional[str] = None,
-    progress_cb: Optional[Callable] = None,
-    keep_temp: bool = False,
-) -> dict:
-    """
-    Verify a backup by performing a full test-restore to a temporary directory
-    and comparing every restored file against the MANIFEST snapshot hashes.
-
-    Workflow:
-      1.  Load MANIFEST.json — fail fast if absent / corrupt.
-      2.  Create an OS temp directory (under the system temp root, never inside
-          the watched source or the backup destination).
-      3.  Call restore_backup() to restore all files into the temp dir.
-          This path exercises the full restore stack: decompression, decryption,
-          MANIFEST validation, and file-copy logic.
-      4.  For every entry in the manifest snapshot that carries a non-empty
-          stored hash, re-hash the restored file and compare byte-for-byte.
-      5.  Encrypted / compressed files whose snapshot hash is empty (normal —
-          the snapshot stores plaintext hashes but encrypted ciphertext is in
-          the backup dir) are *existence-checked* instead: the restore must
-          produce a non-empty file, but no hash comparison is performed.
-      6.  Delete the temp directory unless *keep_temp=True*.
-      7.  Return a detailed report dict.
-
-    Returns::
-
-        {
-          ok:              bool,   # True iff restore succeeded AND 0 errors
-          files_restored:  int,    # files restore_backup() copied
-          files_verified:  int,    # files hash-checked (has stored hash)
-          files_skipped:   int,    # files existence-checked (no stored hash)
-          files_failed:    int,    # verification failures
-          missing_files:   [str],  # expected in snapshot but absent after restore
-          corrupted_files: [str],  # restored but hash mismatch
-          restore_errors:  [str],  # errors from restore_backup()
-          error:           str|None,
-          temp_dir:        str,    # path used (deleted unless keep_temp=True)
-          duration_s:      float,
-        }
-    """
-    import tempfile as _tempfile
-
-    started  = time.time()
-    result: dict = {
-        "ok":              False,
-        "files_restored":  0,
-        "files_verified":  0,
-        "files_skipped":   0,
-        "files_failed":    0,
-        "missing_files":   [],
-        "corrupted_files": [],
-        "restore_errors":  [],
-        "error":           None,
-        "temp_dir":        "",
-        "duration_s":      0.0,
-    }
-
-    backup_dir = _fix_path(backup_dir)
-    bd         = Path(backup_dir)
-    tmp_dir    = None
-
-    try:
-        # ── 1. Load manifest ────────────────────────────────────────────────
-        manifest_p = bd / "MANIFEST.json"
-        if not manifest_p.exists():
-            result["error"] = "MANIFEST.json not found — cannot verify"
-            return result
-        try:
-            with open(manifest_p) as f:
-                manifest = json.load(f)
-        except json.JSONDecodeError as e:
-            result["error"] = f"MANIFEST.json is corrupted: {e}"
-            return result
-
-        snap        = manifest.get("snapshot", {})
-        is_enc      = manifest.get("encrypted", False)
-        is_cmp      = bool(manifest.get("compressed", False))
-        changes     = manifest.get("changes", [])
-        to_restore  = [c for c in changes if c.get("type") in ("added", "modified")]
-
-        if not to_restore and not snap:
-            # Empty backup (no files) — trivially OK
-            result.update({"ok": True, "duration_s": round(time.time() - started, 2)})
-            return result
-
-        # ── 2. Create temp dir ──────────────────────────────────────────────
-        tmp_dir = _tempfile.mkdtemp(prefix="backupsys_verify_")
-        result["temp_dir"] = tmp_dir
-
-        # ── 3. Restore to temp ──────────────────────────────────────────────
-        total_steps = len(to_restore)
-
-        def _restore_progress(restored, total, fname):
-            if progress_cb:
-                try:
-                    progress_cb(restored, total, f"Restoring: {fname}")
-                except Exception:
-                    logger.debug("[suppressed] Exception ignored near: def _restore_progress(restored, total, fname): |             if progress_cb: |  ", exc_info=True)
-                    pass
-
-        restore_result = restore_backup(
-            backup_dir=backup_dir,
-            target_path=tmp_dir,
-            encrypt_key=encrypt_key,
-            progress_cb=_restore_progress,
-            overwrite=True,
-        )
-
-        result["files_restored"] = restore_result.get("files_restored", 0)
-        result["restore_errors"] = list(restore_result.get("errors", []))
-
-        if not restore_result.get("ok", False):
-            result["error"] = restore_result.get("error") or "Restore step failed"
-            return result
-
-        # ── 4 & 5. Verify restored files ────────────────────────────────────
-        verified = 0
-        skipped  = 0
-        failed   = 0
-        missing  = []
-        corrupt  = []
-
-        for entry in to_restore:
-            rel = entry.get("path", "")
-            if not rel:
-                continue
-
-            restored_file = Path(tmp_dir) / rel
-            stored_hash   = snap.get(rel, {}).get("hash", "") if isinstance(snap.get(rel), dict) else ""
-
-            if progress_cb:
-                try:
-                    progress_cb(verified + skipped + failed, total_steps, f"Verifying: {rel}")
-                except Exception:
-                    logger.debug("[suppressed] Exception ignored near: if progress_cb: |                 try: |                     progress_cb(verifie", exc_info=True)
-                    pass
-
-            if not restored_file.exists():
-                # File should have been restored but isn't present
-                missing.append(rel)
-                failed += 1
-                continue
-
-            if stored_hash:
-                # Full hash comparison
-                actual_hash = hash_file(str(restored_file))
-                if actual_hash and actual_hash != stored_hash:
-                    corrupt.append(rel)
-                    failed += 1
-                    logger.warning(
-                        f"[verify-restore] Hash mismatch: {rel} "
-                        f"(expected {stored_hash[:12]}…, got {actual_hash[:12]}…)"
-                    )
-                else:
-                    verified += 1
-            else:
-                # Encrypted or compressed — existence + non-empty size check
-                if restored_file.stat().st_size == 0:
-                    corrupt.append(rel)
-                    failed += 1
-                    logger.warning(f"[verify-restore] Zero-byte file after restore: {rel}")
-                else:
-                    skipped += 1
-
-        result.update({
-            "ok":              (failed == 0 and not result["restore_errors"]),
-            "files_verified":  verified,
-            "files_skipped":   skipped,
-            "files_failed":    failed,
-            "missing_files":   missing,
-            "corrupted_files": corrupt,
-        })
-
-        logger.info(
-            f"[verify-restore] {bd.name}: "
-            f"{verified} verified, {skipped} existence-checked, {failed} failed "
-            f"({result['files_restored']} files restored to temp)"
-        )
-
-    except Exception as exc:
-        import traceback
-        result["error"] = str(exc)
-        logger.error(f"[verify-restore] Unexpected error: {exc}\n{traceback.format_exc()}")
-
-    finally:
-        result["duration_s"] = round(time.time() - started, 2)
-        if tmp_dir and not keep_temp:
-            try:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-            except Exception:
-                logger.debug('[suppressed] Exception ignored.', exc_info=True)
-                pass
 
     return result
 
@@ -5535,12 +6097,16 @@ def validate_backup(backup_dir: str) -> dict:
             result["error"] = "BACKUP.sha256 not found"
             return result
 
-        stored_hash           = hash_file_p.read_text().split()[0]
+        _hash_txt = hash_file_p.read_text(encoding="utf-8").split()
+        if not _hash_txt:
+            result["error"] = "BACKUP.sha256 is empty"
+            return result
+        stored_hash           = _hash_txt[0]
         result["stored_hash"] = stored_hash
 
         if manifest_p.exists():
             try:
-                with open(manifest_p) as f:
+                with open(manifest_p, encoding="utf-8-sig") as f:
                     manifest = json.load(f)
             except json.JSONDecodeError:
                 result["error"] = "MANIFEST.json is corrupted (invalid JSON)"
@@ -5577,11 +6143,14 @@ def validate_backup(backup_dir: str) -> dict:
             )
 
         h = hashlib.sha256()
-        for fp in sorted(bd.rglob("*")):
-            if fp.is_file() and fp.name not in EXCLUDE:
-                rel = str(fp.relative_to(bd))
-                h.update(rel.encode())
-                h.update(hash_file(str(fp)).encode())
+        # Order by the relative-path STRING, exactly like run_backup() does when
+        # it writes BACKUP.sha256: sorting Path objects compares component-wise
+        # and disagrees with string order ("docs/a.txt" vs "docs.txt",
+        # "a-b/x" vs "a/x"), which made such backups validate as corrupted.
+        for rel, fp in sorted((str(_f.relative_to(bd)), _f) for _f in bd.rglob("*")
+                              if _is_hashed_backup_file(_f)):
+            h.update(rel.encode())
+            h.update(hash_file(str(fp)).encode())
         computed                = h.hexdigest()
         result["computed_hash"] = computed
         result["valid"]         = (computed == stored_hash)
@@ -5648,7 +6217,7 @@ def get_backup_by_id(destination: str, backup_id: str) -> Optional[Tuple[str, di
         if not mp.exists():
             continue
         try:
-            with open(mp) as f:
+            with open(mp, encoding="utf-8-sig") as f:
                 m = json.load(f)
             if m.get("backup_id") == backup_id:
                 return str(d), m
@@ -5710,112 +6279,6 @@ def browse_backup_contents(backup_dir: str) -> dict:
     return {"files": files, "deleted": deleted, "total": len(files)}
 
 
-def restore_single_file(
-    backup_dir: str,
-    relative_path: str,
-    target_path: str,
-    encrypt_key: Optional[str] = None,
-    overwrite: bool = True,
-) -> dict:
-    """
-    Restore a single file from a backup directory.
-
-    Args:
-        backup_dir:     Path to the versioned backup directory.
-        relative_path:  Relative path of the file inside the backup
-                        (as returned by browse_backup_contents).
-        target_path:    Full destination path where the file should be written.
-                        If it is a directory, the original filename is appended.
-        encrypt_key:    Fernet/AES key if the backup is encrypted.
-        overwrite:      If False and target already exists, skip and report.
-
-    Returns a dict::
-
-        { "ok": bool, "restored_to": str, "size_bytes": int, "error": str|None }
-    """
-    import gzip as _gz
-
-    result: dict = {"ok": False, "restored_to": "", "size_bytes": 0, "error": None}
-
-    try:
-        bd  = Path(_fix_path(backup_dir))
-        rel = relative_path.lstrip("/\\")
-
-        # Strip any .enc / .gz suffixes so we can find the actual disk file
-        # even when the caller passes the logical (decrypted) name.
-        candidates = [
-            bd / rel,
-            bd / (rel + ".enc"),
-            bd / (rel + ".gz"),
-            bd / (rel + ".enc.gz"),
-            bd / (rel + ".gz.enc"),
-        ]
-        src_file: Optional[Path] = None
-        for c in candidates:
-            if c.exists() and c.is_file():
-                src_file = c
-                break
-
-        if src_file is None:
-            result["error"] = f"File not found in backup: {rel}"
-            return result
-
-        dest = Path(_fix_path(target_path))
-        if dest.is_dir():
-            # Keep original filename, not the .enc/.gz decorated name
-            base_name = Path(rel).name
-            for suffix in (".enc", ".gz"):
-                if base_name.endswith(suffix):
-                    base_name = base_name[: -len(suffix)]
-            dest = dest / base_name
-
-        if dest.exists() and not overwrite:
-            result["error"] = f"Target already exists and overwrite=False: {dest}"
-            return result
-
-        dest.parent.mkdir(parents=True, exist_ok=True)
-
-        # Decrypt and/or decompress into a temp file, then move atomically
-        import tempfile
-        tmp_fd, tmp_path = tempfile.mkstemp(dir=dest.parent)
-        os.close(tmp_fd)
-        tmp = Path(tmp_path)
-
-        try:
-            name = src_file.name
-            if encrypt_key and (".enc" in name):
-                # Decrypt to tmp (handles both AES-GCM and legacy Fernet)
-                _decrypt_file(str(src_file), str(tmp), encrypt_key)
-                # If also compressed (.gz.enc or .enc.gz) — decompress tmp in place
-                if ".gz" in name:
-                    gz_tmp = Path(str(tmp) + ".gz2")
-                    tmp.rename(gz_tmp)
-                    with _gz.open(str(gz_tmp), "rb") as fin, open(str(tmp), "wb") as fout:
-                        shutil.copyfileobj(fin, fout)
-                    gz_tmp.unlink(missing_ok=True)
-            elif ".gz" in name:
-                with _gz.open(str(src_file), "rb") as fin, open(str(tmp), "wb") as fout:
-                    shutil.copyfileobj(fin, fout)
-            else:
-                shutil.copy2(str(src_file), str(tmp))
-
-            size = tmp.stat().st_size
-            os.replace(str(tmp), str(dest))
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            raise
-
-        result.update({"ok": True, "restored_to": str(dest), "size_bytes": size})
-        logger.info(f"[restore] Single file restored: {rel} → {dest} ({_human_size(size)})")
-
-    except Exception as exc:
-        import traceback
-        logger.error(f"[restore] Single file restore failed: {exc}\n{traceback.format_exc()}")
-        result["error"] = str(exc)
-
-    return result
-
-
 # ─── Read file safely ─────────────────────────────────────────────────────────
 
 def read_file_safe(path: str) -> dict:
@@ -5855,7 +6318,7 @@ def _short_id() -> str:
 
 def rotate_encryption_key(backup_dir, old_key, new_key, progress_cb=None):
     """
-    Rotate the encryption key for an encrypted backup directory.
+    Rotate the encryption key for an encrypted backup directory — all or nothing.
 
     The engine stores encrypted *data* files under their ORIGINAL relative path
     (no .enc suffix); only the manifest carries the .enc suffix
@@ -5864,41 +6327,69 @@ def rotate_encryption_key(backup_dir, old_key, new_key, progress_cb=None):
     would catch only the manifest and silently leave every data file encrypted
     with the old key (corrupting the backup).
 
-    Steps:
-      1. Load the authoritative manifest (decrypting MANIFEST.json.enc with the
-         old key when present; otherwise the plaintext MANIFEST.json).
-      2. For each backed-up data file: decrypt with old_key, re-encrypt with
-         new_key, replace in place, and update its manifest hash.
-      3. Re-encrypt the manifest with the new key (or rewrite the plaintext one).
-      4. Recompute BACKUP.sha256 so validate_backup() still passes afterwards.
+    A backup whose files are split between two keys is worse than a failed
+    rotation (nobody can tell which file needs which key), so the work is done
+    in three phases and a failure in the first two changes nothing:
+
+      1. STAGE + VERIFY: load the manifest with the old key; for every data
+         file write a re-encrypted copy next to it (<name>.rotate-stage), then
+         decrypt that copy with the NEW key and compare it with the plaintext.
+         Any failure (wrong old key, disk full, verification mismatch) deletes
+         every staged copy and returns with the backup untouched.
+      2. SWAP: each original is renamed to <name>.rotate-old and its staged
+         copy renamed into place; then BACKUP.sha256; the manifest goes LAST.
+         If any rename fails, every swap done so far is reverted.
+      3. COMMIT: the .rotate-old originals are deleted.
+
+    Needs temporary free space of about the size of the backup (the staged
+    copies).  If the process is killed during phase 2, the originals remain as
+    *.rotate-old files; a later rotation refuses to run until those have been
+    restored or removed (renaming one back over its target undoes the swap).
 
     progress_cb(rel_path, idx, total) is called for progress updates if provided.
-    Returns: {ok: bool, files_rotated: int, errors: list}
+    Returns: {ok: bool, files_rotated: int, errors: list[, warnings: list]}.
+    A plaintext backup returns ok=False with not_encrypted=True (nothing to do).
+    On failure files_rotated is 0 and the backup is unchanged (unless the
+    errors say a rollback itself failed).
     """
     import tempfile
     backup_dir = _fix_path(backup_dir)
     bd = Path(backup_dir)
-    errors = []
-    files_rotated = 0
+    errors: list = []
+
+    def _fail(*msgs):
+        return {"ok": False, "files_rotated": 0, "errors": list(msgs)}
 
     enc_manifest_path = bd / "MANIFEST.json.enc"
     manifest_path     = bd / "MANIFEST.json"
     manifest_encrypted = enc_manifest_path.exists()
+
+    # ── 0. Refuse to run over the remains of an interrupted rotation ─────────
+    try:
+        interrupted = [p for p in bd.rglob("*") if p.name.endswith(_ROTATE_OLD_SUFFIX)]
+    except Exception:
+        interrupted = []
+    if interrupted:
+        return _fail(
+            "An earlier key rotation of this backup was interrupted. The original "
+            f"file(s) were kept as '*{_ROTATE_OLD_SUFFIX}' (e.g. {interrupted[0]}). "
+            "Rename each one back to its original name (dropping the suffix, "
+            "replacing the file there) and delete leftover "
+            f"'*{_ROTATE_STAGE_SUFFIX}' files, then rotate again.")
 
     # ── 1. Load the authoritative manifest (with the file list) ──────────────
     if manifest_encrypted:
         try:
             manifest = json.loads(_decrypt_bytes(enc_manifest_path.read_bytes(), old_key))
         except Exception as e:
-            return {"ok": False, "files_rotated": 0,
-                    "errors": [f"Could not decrypt MANIFEST.json.enc with the old key "
-                               f"(wrong key or corrupted backup): {e}"]}
+            return _fail("Could not decrypt MANIFEST.json.enc with the old key "
+                         f"(wrong key or corrupted backup): {e}")
     else:
         try:
             with open(manifest_path, "r", encoding="utf-8") as f:
                 manifest = json.load(f)
         except Exception as e:
-            return {"ok": False, "files_rotated": 0, "errors": [f"Failed to load manifest: {e}"]}
+            return _fail(f"Failed to load manifest: {e}")
 
     snap = manifest.get("snapshot", {})
 
@@ -5906,10 +6397,10 @@ def rotate_encryption_key(backup_dir, old_key, new_key, progress_cb=None):
     # absence of an encrypted manifest AND a falsy "encrypted" flag, and report
     # clearly instead of failing later with a misleading "wrong key" decrypt error.
     if not manifest_encrypted and not manifest.get("encrypted"):
-        return {"ok": False, "files_rotated": 0,
-                "errors": ["This backup is not encrypted — there is nothing to rotate."]}
+        r = _fail("This backup is not encrypted — there is nothing to rotate.")
+        r["not_encrypted"] = True
+        return r
 
-    # ── 2. Rotate each backed-up data file (dedup, preserve manifest order) ──
     rel_paths, _seen = [], set()
     for entry in manifest.get("changes", []):
         if entry.get("type") in ("added", "modified"):
@@ -5918,7 +6409,20 @@ def rotate_encryption_key(backup_dir, old_key, new_key, progress_cb=None):
                 _seen.add(rp)
                 rel_paths.append(rp)
 
+    def _rm(p):
+        try:
+            if p and os.path.exists(p):
+                os.remove(p)
+            return True
+        except Exception:
+            logger.debug("[rotate] could not remove %s", p, exc_info=True)
+            return False
+
+    # ── 2. Phase 1: stage every file under the new key and verify it ─────────
+    stage_paths: list = []     # every staged file created (for cleanup)
+    staged: list = []          # (rel_path, data_file, stage_path, new_hash)
     total = len(rel_paths)
+    stage_error = None
     for idx, rel_path in enumerate(rel_paths):
         data_file = bd / rel_path
         if not data_file.is_file():
@@ -5926,71 +6430,123 @@ def rotate_encryption_key(backup_dir, old_key, new_key, progress_cb=None):
             # backup only stores changed files) — nothing to rotate here.
             if progress_cb:
                 try: progress_cb(rel_path, idx + 1, total)
-                except Exception: pass
+                except Exception: logger.debug("[rotate] progress_cb raised", exc_info=True)
             continue
-        tmp_dec_path = tmp_enc_path = None
+        # The staged copy lives NEXT TO the target, not in %TEMP%: os.replace()
+        # cannot move a file between volumes on Windows (WinError 17).
+        stage = str(data_file.with_name(data_file.name + _ROTATE_STAGE_SUFFIX))
+        tmp_plain = tmp_check = None
         try:
-            with tempfile.NamedTemporaryFile(delete=False) as tmp_dec:
-                tmp_dec_path = tmp_dec.name
-            _decrypt_file(str(data_file), tmp_dec_path, old_key)
-            with tempfile.NamedTemporaryFile(delete=False) as tmp_enc:
-                tmp_enc_path = tmp_enc.name
-            new_hash = _encrypt_file(tmp_dec_path, tmp_enc_path, new_key)
-            os.replace(tmp_enc_path, str(data_file))
-            tmp_enc_path = None  # consumed by os.replace
-            files_rotated += 1
+            _rm(stage)                           # stale copy from a killed run
+            with tempfile.NamedTemporaryFile(delete=False) as t:
+                tmp_plain = t.name
+            _decrypt_file(str(data_file), tmp_plain, old_key)
+            stage_paths.append(stage)
+            new_hash = _encrypt_file(tmp_plain, stage, new_key)
+            # Prove the new ciphertext opens with the NEW key and yields the
+            # same bytes before anything is replaced.
+            with tempfile.NamedTemporaryFile(delete=False) as t:
+                tmp_check = t.name
+            _decrypt_file(stage, tmp_check, new_key)
+            h_plain = hash_file(tmp_plain)
+            if not h_plain or h_plain != hash_file(tmp_check):
+                raise ValueError("verification failed: the re-encrypted copy does "
+                                 "not decrypt to the original content")
+            staged.append((rel_path, data_file, stage, new_hash))
+        except Exception as e:
+            stage_error = f"{rel_path}: {e}"
+        finally:
+            _rm(tmp_plain)
+            _rm(tmp_check)
+        if stage_error:
+            break
+        if progress_cb:
+            try: progress_cb(rel_path, idx + 1, total)
+            except Exception: logger.debug("[rotate] progress_cb raised", exc_info=True)
+
+    # Prepare the new manifest (still nothing replaced).
+    manifest_stage = None
+    if stage_error is None:
+        for rel_path, _df, _st, new_hash in staged:
             if rel_path in snap:
                 snap[rel_path]["hash"] = new_hash
+        manifest_target = enc_manifest_path if manifest_encrypted else manifest_path
+        manifest_stage = str(manifest_target.with_name(manifest_target.name + _ROTATE_STAGE_SUFFIX))
+        try:
+            payload = json.dumps(manifest, indent=2).encode()
+            if manifest_encrypted:
+                blob = _encrypt_bytes(payload, new_key)
+                if json.loads(_decrypt_bytes(blob, new_key)) != manifest:
+                    raise ValueError("verification failed: manifest does not round-trip")
+                payload = blob
+            Path(manifest_stage).write_bytes(payload)
+            stage_paths.append(manifest_stage)
         except Exception as e:
-            errors.append(f"{rel_path}: {e}")
-        finally:
-            for p in (tmp_dec_path, tmp_enc_path):
-                if p and os.path.exists(p):
-                    try: os.remove(p)
-                    except Exception:
-                        logger.debug("[rotate] could not remove temp file", exc_info=True)
-        if progress_cb:
-            try:
-                progress_cb(rel_path, idx + 1, total)
-            except Exception:
-                logger.debug("[rotate] progress_cb raised", exc_info=True)
+            stage_error = f"manifest: {e}"
 
-    # If there were files to rotate but none decrypted, the old key was almost
-    # certainly wrong — fail loudly rather than reporting a bogus success.
-    if total > 0 and files_rotated == 0:
-        return {"ok": False, "files_rotated": 0,
-                "errors": errors or ["No files could be re-encrypted — wrong old key?"]}
+    if stage_error is not None:
+        for p in stage_paths:
+            _rm(p)
+        return _fail(stage_error,
+                     "No file was changed: the backup is exactly as it was and "
+                     "still uses the old key.")
 
-    # ── 3. Persist the manifest under the new key ────────────────────────────
+    # ── 3. Phase 2: swap into place; revert everything if any step fails ─────
+    swapped: list = []         # (target, old_copy) already swapped
+
+    def _swap(target: Path, stage_path: str):
+        old = None
+        if target.exists():
+            old = target.with_name(target.name + _ROTATE_OLD_SUFFIX)
+            os.replace(str(target), str(old))
+            swapped.append((target, old))
+        os.replace(stage_path, str(target))
+
     try:
-        if manifest_encrypted:
-            enc_manifest_path.write_bytes(
-                _encrypt_bytes(json.dumps(manifest, indent=2).encode(), new_key)
-            )
-        else:
-            with open(manifest_path, "w", encoding="utf-8") as f:
-                json.dump(manifest, f, indent=2)
-    except Exception as e:
-        errors.append(f"Failed to save manifest: {e}")
-        return {"ok": False, "files_rotated": files_rotated, "errors": errors}
+        for _rel, data_file, stage, _h in staged:
+            _swap(data_file, stage)
 
-    # ── 4. Refresh BACKUP.sha256 so validate_backup() still matches ──────────
-    # The ciphertext changed, so the stored content hash is now stale.  Recompute
-    # it with the same algorithm validate_backup() uses (rglob + EXCLUDE).
-    try:
+        # BACKUP.sha256 covers the new ciphertext of every data file.
         hash_file_path = bd / "BACKUP.sha256"
         if hash_file_path.exists():
             _bh = hashlib.sha256()
-            for fp in sorted(bd.rglob("*")):
-                if fp.is_file() and fp.name not in EXCLUDE:
-                    _r = str(fp.relative_to(bd))
-                    _bh.update(_r.encode())
-                    _bh.update(hash_file(str(fp)).encode())
-            hash_file_path.write_text(f"{_bh.hexdigest()}  {bd.name}\n")
-    except Exception as e:
-        errors.append(f"Failed to update BACKUP.sha256: {e}")
+            for _rel_s, fp in sorted((str(_f.relative_to(bd)), _f) for _f in bd.rglob("*")
+                                     if _is_hashed_backup_file(_f)):
+                _bh.update(_rel_s.encode())
+                _bh.update(hash_file(str(fp)).encode())
+            sha_stage = str(hash_file_path.with_name(hash_file_path.name + _ROTATE_STAGE_SUFFIX))
+            Path(sha_stage).write_text(f"{_bh.hexdigest()}  {bd.name}\n", encoding="utf-8")
+            stage_paths.append(sha_stage)
+            _swap(hash_file_path, sha_stage)
 
-    return {"ok": len(errors) == 0, "files_rotated": files_rotated, "errors": errors}
+        # The manifest is switched LAST: it is what tells a reader which key.
+        _swap(manifest_target, manifest_stage)
+    except Exception as e:
+        failed_restore = []
+        for target, old in reversed(swapped):
+            try:
+                os.replace(str(old), str(target))
+            except Exception as re_err:
+                failed_restore.append(f"{old} -> {target}: {re_err}")
+        for p in stage_paths:
+            _rm(p)
+        msgs = [f"Key rotation failed while replacing files ({e}). "
+                "Changes were reverted."]
+        if failed_restore:
+            msgs = [f"Key rotation failed while replacing files ({e}) AND the "
+                    "revert was incomplete. Rename these '*"
+                    f"{_ROTATE_OLD_SUFFIX}' originals back by hand:"] + failed_restore
+        return _fail(*msgs)
+
+    # ── 4. Phase 3: commit — drop the superseded originals ───────────────────
+    warnings = []
+    for _target, old in swapped:
+        if not _rm(str(old)):
+            warnings.append(f"Could not delete {old}; delete it manually.")
+    result = {"ok": True, "files_rotated": len(staged), "errors": []}
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 # ─── Cleanup helpers (preview + delete old backups) ──────────────────────────
@@ -6038,31 +6594,17 @@ def preview_cleanup(backups_dir: str, retention_days: int, watch_id: str = None)
 
 def cleanup_old_backups(backups_dir: str, retention_days: int, watch_id: str = None) -> dict:
     """
-    Delete old backup folders under `backups_dir` older than `retention_days`.
+    DISABLED (no-delete policy): BackupSys never deletes files, so this no longer
+    removes anything.  Old backup folders must be removed manually.
     Returns keys: ok, deleted (count), freed_bytes (int), freed_human (str).
     """
-    preview = preview_cleanup(backups_dir, retention_days, watch_id=watch_id)
+    logger.warning("[no-delete] cleanup_old_backups called — deletion is disabled; nothing removed")
     deleted = 0
     freed = 0
-    for pstr in preview.get("to_delete", []):
-        try:
-            p = Path(pstr)
-            size = 0
-            for fp in p.rglob("*"):
-                try:
-                    if fp.is_file():
-                        size += fp.stat().st_size
-                except Exception:
-                    continue
-            shutil.rmtree(p, ignore_errors=True)
-            deleted += 1
-            freed += size
-        except Exception:
-            continue
 
     def _human_size(n: int) -> str:
         for unit in ("B", "KB", "MB", "GB", "TB"):
-            if n < 1024:
+            if n < 1024 and (unit == "B" or round(n, 1) < 1024):
                 return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
             n /= 1024
         return f"{n:.1f} PB"

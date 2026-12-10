@@ -41,8 +41,11 @@ else:
 @pytest.fixture(autouse=True)
 def _inject_mocks():
     """Re-inject the mocks for each test so local imports inside commands work."""
-    _be_mock.reset_mock()
-    _cfg_mock.reset_mock()
+    # reset_mock() alone keeps side_effect / return_value, so a test that set
+    # side_effect=RuntimeError (TestCmdKeygen) broke every later test that used
+    # the same mock whenever the order changed (pytest-randomly in CI).
+    _be_mock.reset_mock(return_value=True, side_effect=True)
+    _cfg_mock.reset_mock(return_value=True, side_effect=True)
     sys.modules["backup_engine"]  = _be_mock
     sys.modules["config_manager"] = _cfg_mock
     yield
@@ -83,14 +86,17 @@ def simple_cfg(watch_a, watch_b):
 @pytest.fixture(autouse=True)
 def _reset_mocks():
     """Reset shared module mocks between tests."""
-    _cfg_mock.reset_mock()
-    _be_mock.reset_mock()
+    _cfg_mock.reset_mock(return_value=True, side_effect=True)
+    _be_mock.reset_mock(return_value=True, side_effect=True)
     yield
 
 
 # ── _human ────────────────────────────────────────────────────────────────────
 
 class TestHuman:
+    def test_restore_removed_from_cli(self):
+        assert not hasattr(cli, "cmd_restore")
+
     def test_bytes(self):
         assert cli._human(512) == "512.0 B"
 
@@ -141,10 +147,16 @@ class TestLatestBackupDir:
         result = cli._latest_backup_dir(str(tmp_path), "My Documents")
         assert "20260502" in result
 
-    def test_fallback_to_date_pattern(self, tmp_path):
+    def test_no_fallback_to_another_watchs_backup(self, tmp_path):
+        # A dated folder of a DIFFERENT watch must never be returned: validating it
+        # would report "integrity OK" for the wrong data.
+        (tmp_path / "20260503_090000__Other").mkdir()
         (tmp_path / "20260503_090000_extra").mkdir()
-        result = cli._latest_backup_dir(str(tmp_path), "NonExistent")
-        assert result is not None and "20260503" in result
+        assert cli._latest_backup_dir(str(tmp_path), "NonExistent") is None
+
+    def test_ignores_a_plain_file_with_a_matching_name(self, tmp_path):
+        (tmp_path / "20260503_090000__Docs").write_text("not a folder")
+        assert cli._latest_backup_dir(str(tmp_path), "Docs") is None
 
     def test_returns_none_when_no_candidates(self, tmp_path):
         assert cli._latest_backup_dir(str(tmp_path), "Watch") is None
@@ -222,7 +234,7 @@ class TestCmdConfig:
         assert "myhost.example.com" in capsys.readouterr().out
 
     def test_redacts_token_fields(self, capsys):
-        cfg = {"dest_webdav": {"url": "https://dav.example.com", "token": "tok123"}, "watches": []}
+        cfg = {"dest_https": {"url": "https://api.example.com", "token": "tok123"}, "watches": []}
         cli.cmd_config(Namespace(), cfg)
         assert "tok123" not in capsys.readouterr().out
 
@@ -349,184 +361,12 @@ class TestCmdValidate:
         assert rc == 1
 
 
-# ── cmd_restore ───────────────────────────────────────────────────────────────
-
-class TestCmdRestore:
-    """Tests for cmd_restore — local, remote (HTTPS), and edge-case paths."""
-
-    def _args(self, **kw):
-        defaults = dict(watch="My Documents", target="/tmp/out",
-                        backup_id=None, full_chain=False, no_overwrite=False)
-        defaults.update(kw)
-        return Namespace(**defaults)
-
-    def _cfg(self, watch, dest_type="local", extra=None):
-        cfg = {"watches": [watch], "destination": "/b", "dest_type": dest_type}
-        if extra:
-            cfg.update(extra)
-        return cfg
-
-    # ── guard clauses ─────────────────────────────────────────────────────────
-
-    def test_watch_not_found_returns_one(self, capsys):
-        rc = cli.cmd_restore(self._args(watch="Ghost"),
-                             {"watches": [], "destination": "/b", "dest_type": "local"})
-        assert rc == 1
-
-    def test_missing_target_returns_one(self, capsys, watch_a):
-        rc = cli.cmd_restore(self._args(target=None), self._cfg(watch_a))
-        assert rc == 1
-        assert "--target" in capsys.readouterr().err
-
-    def test_no_backups_found_returns_one(self, capsys, watch_a):
-        _be_mock.list_backups.return_value = []
-        rc = cli.cmd_restore(self._args(), self._cfg(watch_a))
-        assert rc == 1
-
-    # ── local restore ─────────────────────────────────────────────────────────
-
-    def test_successful_local_restore_returns_zero(self, capsys, watch_a):
-        _be_mock.list_backups.return_value = [
-            {"id": "bk_1", "timestamp": "2026-05-01T10:00:00", "size_human": "5 MB",
-             "status": "success", "dir": "/b/snap"}
-        ]
-        _be_mock.restore_backup.return_value = {"ok": True, "files_restored": 7, "skipped": 0}
-        rc = cli.cmd_restore(self._args(), self._cfg(watch_a))
-        assert rc == 0
-        assert "7" in capsys.readouterr().out
-
-    def test_restore_engine_failure_returns_one(self, capsys, watch_a):
-        _be_mock.list_backups.return_value = [
-            {"id": "bk_1", "timestamp": "2026-05-01T10:00:00", "size_human": "1 MB",
-             "status": "success", "dir": "/b/snap"}
-        ]
-        _be_mock.restore_backup.return_value = {"ok": False, "error": "disk full"}
-        rc = cli.cmd_restore(self._args(), self._cfg(watch_a))
-        assert rc == 1
-
-    def test_specific_backup_id_is_used(self, watch_a):
-        # Use the real list_backups() keys (backup_id / backup_dir). The previous
-        # mock used "id"/"dir", which list_backups never returns — that mismatch
-        # is exactly the bug that was fixed in cmd_restore.
-        backups = [
-            {"backup_id": "bk_old", "timestamp": "2026-04-01T00:00:00", "total_size_bytes": 1024,
-             "status": "success", "backup_dir": "/b/old"},
-            {"backup_id": "bk_new", "timestamp": "2026-05-01T00:00:00", "total_size_bytes": 2048,
-             "status": "success", "backup_dir": "/b/new"},
-        ]
-        _be_mock.list_backups.return_value = backups
-        _be_mock.restore_backup.return_value = {"ok": True, "files_restored": 3, "skipped": 0}
-        cli.cmd_restore(self._args(backup_id="bk_old"), self._cfg(watch_a))
-        assert _be_mock.restore_backup.call_args[1]["backup_dir"] == "/b/old"
-
-    def test_restore_resolves_real_backup_dir_key(self, watch_a):
-        """Regression: cmd_restore must read list_backups()'s real "backup_dir"
-        key. It used to read "dir"/"path" (always None), so single-snapshot
-        restore failed with 'Could not determine backup directory path'. This
-        mock uses ONLY the real keys, so a revert to "dir" would fail here."""
-        _be_mock.list_backups.return_value = [
-            {"backup_id": "bk_1", "timestamp": "2026-05-01T10:00:00",
-             "total_size_bytes": 5_000_000, "status": "success",
-             "backup_dir": "/b/real_snap"},
-        ]
-        _be_mock.restore_backup.return_value = {"ok": True, "files_restored": 2, "skipped": 0}
-        rc = cli.cmd_restore(self._args(), self._cfg(watch_a))
-        assert rc == 0
-        assert _be_mock.restore_backup.call_args[1]["backup_dir"] == "/b/real_snap"
-
-    def test_unknown_backup_id_returns_one(self, watch_a):
-        _be_mock.list_backups.return_value = [
-            {"id": "bk_1", "status": "success", "dir": "/b/d",
-             "timestamp": "2026-05-01T00:00:00", "size_human": "1 MB"}
-        ]
-        rc = cli.cmd_restore(self._args(backup_id="bk_ghost"), self._cfg(watch_a))
-        assert rc == 1
-
-    def test_full_chain_calls_restore_full_chain(self, watch_a):
-        _be_mock.list_backups.return_value = [
-            {"id": "bk_1", "timestamp": "2026-05-01T10:00:00", "size_human": "5 MB",
-             "status": "success", "dir": "/b/snap"}
-        ]
-        _be_mock.restore_full_chain.return_value = {"ok": True, "files_restored": 4, "skipped": 0}
-        cli.cmd_restore(self._args(full_chain=True), self._cfg(watch_a))
-        _be_mock.restore_full_chain.assert_called_once()
-        _be_mock.restore_backup.assert_not_called()
-
-    def test_no_overwrite_flag_forwarded(self, watch_a):
-        _be_mock.list_backups.return_value = [
-            {"id": "bk_1", "timestamp": "2026-05-01T10:00:00", "size_human": "1 MB",
-             "status": "success", "dir": "/b/snap"}
-        ]
-        _be_mock.restore_backup.return_value = {"ok": True, "files_restored": 0, "skipped": 5}
-        cli.cmd_restore(self._args(no_overwrite=True), self._cfg(watch_a))
-        assert _be_mock.restore_backup.call_args[1]["overwrite"] is False
-
-    # ── HTTPS remote restore ──────────────────────────────────────────────────
-
-    def test_https_calls_download_from_https(self, watch_a):
-        """download_from_https must be invoked when dest_type is 'https'."""
-        cfg = self._cfg(watch_a, dest_type="https",
-                        extra={"dest_https": {"url": "https://bk.example.com", "token": "tok"}})
-        _be_mock.list_backups.return_value = [
-            {"id": "bk_1", "timestamp": "2026-05-01T10:00:00", "size_human": "5 MB",
-             "status": "success", "dir": "/tmp/fake_restore/snap"}
-        ]
-        _be_mock.restore_backup.return_value = {"ok": True, "files_restored": 2, "skipped": 0}
-
-        tu_mock = MagicMock()
-        tu_mock.download_from_https.return_value = {"status": "ok", "downloaded": 3}
-
-        with patch.dict(sys.modules, {"transport_utils": tu_mock}):
-            with patch("tempfile.mkdtemp", return_value="/tmp/fake_restore"):
-                with patch("shutil.rmtree"):
-                    cli.cmd_restore(self._args(), cfg)
-
-        tu_mock.download_from_https.assert_called_once()
-
-    def test_https_download_failure_returns_one(self, capsys, watch_a):
-        cfg = self._cfg(watch_a, dest_type="https",
-                        extra={"dest_https": {"url": "https://x.example.com", "token": "t"}})
-        tu_mock = MagicMock()
-        tu_mock.download_from_https.return_value = {"status": "error",
-                                                    "error": "connection refused"}
-        with patch.dict(sys.modules, {"transport_utils": tu_mock}):
-            with patch("tempfile.mkdtemp", return_value="/tmp/fake2"):
-                with patch("shutil.rmtree"):
-                    rc = cli.cmd_restore(self._args(), cfg)
-        assert rc == 1
-        assert "connection refused" in capsys.readouterr().err
-
-    def test_https_passes_dest_https_config(self, watch_a):
-        """The https_config dict from cfg['dest_https'] must be forwarded to download_from_https."""
-        https_conf = {"url": "https://bk.example.com", "token": "mytoken", "verify_ssl": False}
-        cfg = self._cfg(watch_a, dest_type="https", extra={"dest_https": https_conf})
-        _be_mock.list_backups.return_value = [
-            {"id": "bk_1", "timestamp": "2026-05-01T10:00:00", "size_human": "1 MB",
-             "status": "success", "dir": "/tmp/fake_restore/snap"}
-        ]
-        _be_mock.restore_backup.return_value = {"ok": True, "files_restored": 1, "skipped": 0}
-
-        tu_mock = MagicMock()
-        tu_mock.download_from_https.return_value = {"status": "ok", "downloaded": 1}
-
-        with patch.dict(sys.modules, {"transport_utils": tu_mock}):
-            with patch("tempfile.mkdtemp", return_value="/tmp/fake_restore"):
-                with patch("shutil.rmtree"):
-                    cli.cmd_restore(self._args(), cfg)
-
-        _call_args = tu_mock.download_from_https.call_args
-        # Second positional arg (or kwarg) should be the https_config dict
-        passed_cfg = _call_args[0][2] if len(_call_args[0]) >= 3 else _call_args[1].get("https_config")
-        assert passed_cfg is not None
-        assert passed_cfg.get("token") == "mytoken"
-
-
 # ── cmd_config_backups ────────────────────────────────────────────────────────
 
 class TestCmdConfigBackups:
     def test_no_backups_returns_zero_and_warns(self, capsys):
         _cfg_mock.list_config_backups.return_value = []
-        rc = cli.cmd_config_backups(Namespace(restore_n=None), {})
+        rc = cli.cmd_config_backups(Namespace(), {})
         assert rc == 0
         assert "No config backups" in capsys.readouterr().out
 
@@ -535,27 +375,10 @@ class TestCmdConfigBackups:
             {"n": 1, "mtime_iso": "2026-05-01T09:00:00", "size": 2048,
              "path": "/data/config.json.bak.1"},
         ]
-        rc = cli.cmd_config_backups(Namespace(restore_n=None), {})
+        rc = cli.cmd_config_backups(Namespace(), {})
         assert rc == 0
         out = capsys.readouterr().out
         assert "/data/config.json.bak.1" in out
-
-    def test_restore_success_returns_zero(self, capsys):
-        _cfg_mock.restore_config_backup.return_value = {"ok": True}
-        rc = cli.cmd_config_backups(Namespace(restore_n=1), {})
-        assert rc == 0
-        assert "restored" in capsys.readouterr().out.lower()
-
-    def test_restore_failure_returns_one(self, capsys):
-        _cfg_mock.restore_config_backup.return_value = {"ok": False, "error": "not found"}
-        rc = cli.cmd_config_backups(Namespace(restore_n=2), {})
-        assert rc == 1
-        assert "not found" in capsys.readouterr().err
-
-    def test_restore_calls_correct_n(self):
-        _cfg_mock.restore_config_backup.return_value = {"ok": True}
-        cli.cmd_config_backups(Namespace(restore_n=3), {})
-        _cfg_mock.restore_config_backup.assert_called_once_with(3)
 
 
 # ── cmd_search ────────────────────────────────────────────────────────────────

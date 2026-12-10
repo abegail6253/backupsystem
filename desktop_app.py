@@ -16,6 +16,7 @@ import logging
 import time as _time_mod
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Callable, Optional
 
 # Suppress console/PowerShell pop-up windows on Windows
 _WIN_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -142,7 +143,7 @@ from PyQt6.QtGui import (
 # ── Local imports ──────────────────────────────────────────────────────────────
 # i18n first, and outside the backend try/except: it has no heavy deps, and tr()
 # must always exist because it wraps user-facing strings throughout the UI.
-from i18n import tr, set_language, get_language, available_languages
+from i18n import tr, set_language, get_language, available_languages, normalize_language
 
 try:
     import config_manager
@@ -157,13 +158,187 @@ except ImportError as e:
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 APP_NAME        = "Backup System"
-APP_VERSION     = "1.1.10"
+APP_VERSION     = "1.1.11"
+# After a backup, at most this many "backed up" rows are added to history.json
+# (it keeps 5000 rows in total, so older ones could not survive anyway) and at
+# most _HISTORY_WINDOW_LIVE_MAX are inserted into an open History window.  Both
+# run on the UI thread; a first backup of 90 000 files used to freeze it.
+_HISTORY_INJECT_MAX = 5000
+_HISTORY_WINDOW_LIVE_MAX = 200
+
+
+def _normalize_exclusions(patterns, source_path):
+    """(patterns, problems): full-path rules below *source_path* become relative.
+
+    See backup_engine.normalize_exclude_patterns.  Never raises: on any failure
+    the rules are returned as typed.
+    """
+    try:
+        from backup_engine import normalize_exclude_patterns
+        return normalize_exclude_patterns(patterns, source_path)
+    except Exception:
+        return list(patterns or []), []
+
+
+def _exclusion_problem_text(problem) -> str:
+    kind, rule = problem
+    if kind == "source":
+        return tr("{p0}: this is the source folder itself, so it was ignored.", p0=rule)
+    return tr("{p0}: this folder is not inside the source folder, so it will not exclude anything. "
+              "Write the folder as a path below the source folder (for example Projects\\Old).", p0=rule)
+
+
+def _show_exclusion_problems(parent, dlg) -> None:
+    """Tell the user which exclusion rules cannot work (dialog.exclude_problems)."""
+    problems = getattr(dlg, "exclude_problems", None)
+    if not problems:
+        return
+    try:
+        QMessageBox.warning(
+            parent, tr("Exclusion rules"),
+            tr("Some exclusion rules will not work:") + "\n\n"
+            + "\n\n".join(_exclusion_problem_text(pr) for pr in problems))
+    except Exception:
+        pass
 ADMIN_PASS_KEY      = "admin_password_hash"
 ADMIN_ATTEMPTS_KEY  = "admin_failed_attempts"
 ADMIN_LOCKOUT_KEY   = "admin_lockout_until"   # epoch seconds (float)
 SETTINGS_ORG    = "BackupSystem"
 SETTINGS_APP    = "BackupSystem"
 STARTUP_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_TASK_NAME = "BackupSystem"
+
+
+def _startup_command() -> tuple:
+    """(executable, arguments, workdir) used to launch the app at logon."""
+    if getattr(sys, "frozen", False):
+        exe = sys.executable
+        return exe, "--startup", os.path.dirname(exe)
+    script = os.path.abspath(__file__)
+    return sys.executable, f'"{script}" --startup', os.path.dirname(script)
+
+
+def _ps(script: str, timeout: int = 40):
+    return subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-Command", script],
+        capture_output=True, text=True, timeout=timeout,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def _startup_task_exists() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        r = subprocess.run(
+            ["schtasks", "/Query", "/TN", STARTUP_TASK_NAME],
+            capture_output=True, text=True, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _install_startup_task() -> bool:
+    """Create a logon Scheduled Task that runs the app elevated (highest privileges).
+
+    The app needs Administrator rights (it self-elevates through UAC).  Windows
+    silently refuses to launch elevation-requiring programs from the normal
+    HKCU\\...\\Run startup list, so after a reboot the tray icon never appeared.
+    A scheduled task with RunLevel=Highest starts it elevated without a prompt.
+    """
+    if sys.platform != "win32":
+        return False
+    exe, args, workdir = _startup_command()
+    q = lambda v: str(v).replace("'", "''")
+    script = (
+        f"$a = New-ScheduledTaskAction -Execute '{q(exe)}' -Argument '{q(args)}' "
+        f"-WorkingDirectory '{q(workdir)}'; "
+        "$u = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; "
+        "$t = New-ScheduledTaskTrigger -AtLogOn -User $u; $t.Delay = 'PT20S'; "
+        "$p = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Highest; "
+        "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+        "-StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero); "
+        f"Register-ScheduledTask -TaskName '{STARTUP_TASK_NAME}' -Action $a -Trigger $t "
+        "-Principal $p -Settings $s -Force | Out-Null"
+    )
+    try:
+        r = _ps(script)
+        if r.returncode != 0:
+            logging.getLogger(__name__).warning(
+                f"[startup] Register-ScheduledTask failed rc={r.returncode}: {r.stderr.strip()[:300]}")
+            return False
+        return _startup_task_exists()
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"[startup] task install failed: {e!r}")
+        return False
+
+
+def _remove_startup_task() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        subprocess.run(
+            ["schtasks", "/Delete", "/TN", STARTUP_TASK_NAME, "/F"],
+            capture_output=True, text=True, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        pass
+
+
+def _delete_run_key_entry() -> None:
+    if not WINREG_AVAILABLE:
+        return
+    try:
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_KEY, 0, winreg.KEY_SET_VALUE)
+        try:
+            winreg.DeleteValue(k, APP_NAME)
+        except FileNotFoundError:
+            pass
+        winreg.CloseKey(k)
+    except Exception:
+        pass
+
+
+def _enable_startup_on_first_launch() -> None:
+    """Fresh installs only: turn on "Start with Windows" once so the tray app comes
+    back after every reboot.  Runs only for the packaged .exe and only when already
+    elevated; the user can untick it in Settings and it is never re-applied."""
+    try:
+        if sys.platform != "win32" or not getattr(sys, "frozen", False):
+            return
+        import ctypes
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            return
+        if _startup_task_exists():
+            return
+        if _install_startup_task():
+            _delete_run_key_entry()
+            logging.getLogger(__name__).info("[startup] Start-with-Windows enabled by default (first launch).")
+    except Exception as e:
+        logging.getLogger(__name__).debug(f"[startup] first-launch enable skipped: {e!r}")
+
+
+def _migrate_startup_entry() -> None:
+    """Old builds used the HKCU Run key (never starts an elevated app).  If it is
+    present, replace it with the scheduled task."""
+    try:
+        if not WINREG_AVAILABLE or _startup_task_exists():
+            return
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_KEY, 0, winreg.KEY_READ)
+        try:
+            winreg.QueryValueEx(k, APP_NAME)
+            had_run_key = True
+        except FileNotFoundError:
+            had_run_key = False
+        winreg.CloseKey(k)
+        if had_run_key and _install_startup_task():
+            _delete_run_key_entry()
+    except Exception:
+        pass
 TRAY_ICON_SIZE  = 64
 
 # ── Update check — change these two lines if you fork or rename the repo ───────
@@ -171,14 +346,47 @@ GITHUB_REPO          = "abegail6253/backupsystem"   # "<owner>/<repo>"
 GITHUB_RELEASES_URL  = f"https://github.com/{GITHUB_REPO}/releases"
 
 # ── Logging setup ──────────────────────────────────────────────────────────────
+# Longest message (characters) written to the log file / console.  One log call
+# must never be able to flood the rotating log: a single INFO line listing every
+# file of a 58 000-file share was 6 MB, i.e. it rolled the whole log history
+# over at once, so the last few minutes were all a support session could see.
+MAX_LOG_MESSAGE_CHARS = 16000
+LOG_MAX_BYTES = 5 * 1024 * 1024      # size of one log file
+LOG_KEEP_FILES = 60                  # rotated files kept (disk cap = LOG_MAX_BYTES x 61)
+DIAG_BUNDLE_LOG_FILES = 10           # newest log files copied whole into a diagnostic zip
+
+
+class _CapMessageLength(logging.Filter):
+    """Truncate an over-long log message instead of writing megabytes in one record."""
+
+    def filter(self, record):
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True          # a malformed record is reported by the handler itself
+        if len(msg) > MAX_LOG_MESSAGE_CHARS:
+            record.msg = (msg[:MAX_LOG_MESSAGE_CHARS]
+                          + f" ... [truncated {len(msg) - MAX_LOG_MESSAGE_CHARS} more characters]")
+            record.args = ()
+        return True
+
+
 def _setup_logging():
-    """Configure logging to both console and a rotating log file."""
+    """Configure logging to both console and a rotating log file.
+
+    Returns the log file path (str).  Safe to call more than once: the handlers
+    are added only the first time.  It used to return None and add a second set
+    of handlers on every call, so the crash dialog (which calls it to show the
+    log location) printed "Log: None" and every later line was logged twice.
+    """
     import logging.handlers
     log_dir  = Path(os.environ.get("BACKUPSYS_DATA_DIR", Path(__file__).parent)) / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / "backupsys.log"
 
     root = logging.getLogger()
+    if any(getattr(h, "_backupsys_handler", False) for h in root.handlers):
+        return str(log_file)
     root.setLevel(logging.INFO)
 
     fmt = logging.Formatter(
@@ -186,11 +394,17 @@ def _setup_logging():
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    # Rotating file handler: 2 MB per file, keep 5 files
+    # Rotating file handler: 5 MB per file, keep LOG_KEEP_FILES files.  The old
+    # 2 MB x 5 held only a few minutes once a scan logged per folder, and a
+    # problem that is reported days later was already gone.  Per-folder scan
+    # lines are DEBUG now, so normal use writes little and 60 files (at most
+    # 300 MB) cover weeks to months.
     fh = logging.handlers.RotatingFileHandler(
-        log_file, maxBytes=2 * 1024 * 1024, backupCount=5, encoding="utf-8"
+        log_file, maxBytes=LOG_MAX_BYTES, backupCount=LOG_KEEP_FILES, encoding="utf-8"
     )
     fh.setFormatter(fmt)
+    fh.addFilter(_CapMessageLength())
+    fh._backupsys_handler = True
     root.addHandler(fh)
 
     # Console handler (visible when running from terminal or during development)
@@ -199,7 +413,10 @@ def _setup_logging():
         ch = logging.StreamHandler(sys.stdout)
         ch.setLevel(logging.WARNING)
         ch.setFormatter(fmt)
+        ch.addFilter(_CapMessageLength())
+        ch._backupsys_handler = True
         root.addHandler(ch)
+    return str(log_file)
 
 _setup_logging()
 logger = logging.getLogger(__name__)
@@ -878,6 +1095,145 @@ def _is_process_elevated() -> bool:
         return False
 
 
+_FAILED_STATUSES = frozenset({"failed", "failure", "partial_failure", "error"})
+
+
+def _history_status_kind(status) -> str:
+    """Normalise a backup-history status to 'success' / 'failure' / 'other'.
+
+    FIX: the app writes 'failed' / 'partial_failure' / 'cancelled' but the dashboard
+    only counted 'failure', so failed runs showed as 0 failures and were counted as
+    "Cancelled" instead.
+    """
+    st = (status or "").strip().lower()
+    if st == "success":
+        return "success"
+    if st in _FAILED_STATUSES:
+        return "failure"
+    return "other"
+
+
+def _watch_history_stats(history) -> dict:
+    """{watch_id: {'failed': n, 'bytes': total_bytes}} from backup_history entries."""
+    out = {}
+    for e in history or []:
+        rec = out.setdefault(e.get("watch_id"), {"failed": 0, "bytes": 0})
+        if _history_status_kind(e.get("status")) == "failure":
+            rec["failed"] += 1
+        try:
+            rec["bytes"] += int(e.get("bytes_copied") or e.get("size_bytes") or 0)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def _fmt_size(n) -> str:
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return ""
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        # Compare the ROUNDED value: 1048575 B is 1023.999 KB, which printed as
+        # "1024.0 KB" instead of "1.0 MB".
+        if unit == "TB" or (n < 1024 and (unit == "B" or round(n, 1) < 1024)):
+            return f"{int(n)} B" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return ""
+
+
+def _next_run_iso(cfg: dict, w: dict, now=None) -> str:
+    """tz-aware ISO time of the next automatic run of watch *w* ('' when none)."""
+    from datetime import datetime, timedelta, timezone
+    now = now or datetime.now().astimezone()
+    if not cfg.get("auto_backup", False) or w.get("skip_auto_backup") or w.get("paused"):
+        return ""
+    times = w.get("schedule_times") or cfg.get("backup_schedule_times") or []
+    if times:
+        best = None
+        for day in range(8):
+            d = now + timedelta(days=day)
+            bit = 1 << d.weekday()
+            for e in times:
+                if isinstance(e, str):
+                    s, mask = e, 127
+                else:
+                    s, mask = e.get("time", ""), int(e.get("days", 127))
+                if not (mask & bit):
+                    continue
+                try:
+                    hh, mm = int(s[:2]), int(s[3:5])
+                except Exception:
+                    continue
+                cand = d.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                if cand > now and (best is None or cand < best):
+                    best = cand
+            if best is not None:
+                break
+        return best.isoformat() if best is not None else ""
+    try:
+        minutes = float(cfg.get("interval_min", 30) or 30)
+        lb = w.get("last_backup") or ""
+        if lb:
+            base = datetime.fromisoformat(lb)
+            if base.tzinfo is None:
+                base = base.astimezone()   # naive == local time, like _fmt_past_ts
+        else:
+            base = now
+        nxt = base + timedelta(minutes=minutes)
+        return (nxt if nxt > now else now).isoformat()
+    except Exception:
+        return ""
+
+
+def _watch_row_values(w: dict, stats: dict) -> dict:
+    """Display strings for the Admin 'Watches' table (read the REAL config keys)."""
+    st = (w.get("last_backup_status") or "").lower()
+    if w.get("paused"):
+        status = tr("Paused")
+    elif st == "success":
+        status = tr("Success")
+    elif st in _FAILED_STATUSES:
+        status = tr("Failed")
+    else:
+        status = ""
+    dur = w.get("last_backup_duration")
+    try:
+        duration = f"{float(dur):.1f}s" if dur not in (None, "") else ""
+    except (TypeError, ValueError):
+        duration = ""
+    rec = stats.get(w.get("id"), {})
+    size_b = rec.get("bytes") or w.get("last_backup_size") or 0
+    return {
+        "status": status,
+        "duration": duration,
+        "runs": str(int(w.get("backup_count", 0) or 0)),
+        "failed": str(rec.get("failed", 0)),
+        "size": _fmt_size(size_b) if size_b else "",
+    }
+
+
+def _is_drive_root(p: str) -> bool:
+    """True for a bare drive root ('D:', 'D:\\', 'D:/') or a UNC share root."""
+    import ntpath as _nt
+    drv, rest = _nt.splitdrive(str(p).strip())
+    return bool(drv) and rest in ("", "\\", "/")
+
+
+def _sched_day_label(now, diff_secs: float) -> str:
+    """'' if the next scheduled run is later today, else 'tomorrow' / weekday."""
+    from datetime import timedelta as _td
+    try:
+        nxt = now + _td(seconds=diff_secs)
+        days = (nxt.date() - now.date()).days
+    except Exception:
+        return ""
+    if days <= 0:
+        return ""
+    if days == 1:
+        return tr("tomorrow")
+    return nxt.strftime("%a")
+
+
 def _apply_sacl_local(path: str) -> tuple[bool, str]:
     """
     Automatically configure Windows object-auditing (SACL) on a *local* folder
@@ -985,7 +1341,11 @@ def _apply_sacl_local(path: str) -> tuple[bool, str]:
     script_lines = [
         _ps_sacl_block(path),
     ]
-    if parent and parent.lower() != path.lower():
+    # FIX: never put a recursive (ContainerInherit,ObjectInherit) audit rule on a
+    # DRIVE ROOT.  For a watched 'D:\\backups' the parent is 'D:\\', which made
+    # Windows audit every write/delete on the WHOLE drive (Security-log flood and
+    # I/O overhead — dangerous on a customer's server).
+    if parent and parent.lower() != path.lower() and not _is_drive_root(parent):
         script_lines.append(_ps_sacl_block(parent))
     # NOTE: each statement MUST end with ';' — the lines are " ".join()'d into a
     # single PowerShell -Command string. Without the terminator, 'auditpol ...'
@@ -999,11 +1359,13 @@ def _apply_sacl_local(path: str) -> tuple[bool, str]:
     # Ensure the Security event log is large enough so that 4624 Network Logon
     # events are not rotated out before a deletion can be correlated back to them.
     # 512 MB is the recommended minimum for environments with multiple SMB clients.
-    # wevtutil sl only changes the size if the current max is smaller — it is a
-    # no-op when the log is already big enough, so always safe to run.
-    # /rt:false keeps the existing retention policy (overwrite as needed).
+    # FIX: 'wevtutil sl /ms:N' sets the size UNCONDITIONALLY — it is NOT a no-op
+    # when the log is already bigger, so the old unguarded call could SHRINK a
+    # customer's Security log (e.g. 4 GB -> 500 MB) and discard audit history.
+    # The size is now only changed when the current maximum is smaller.
+    # /rt:false = overwrite events as needed (does not stop on a full log).
     script_lines.append(
-        "wevtutil sl Security /ms:524288000 /rt:false;"
+        "if ((Get-WinEvent -ListLog Security).MaximumSizeInBytes -lt 524288000) { wevtutil sl Security /ms:524288000 /rt:false };"
     )
     # Open the firewall so a watching PC can READ this machine's Security log
     # remotely (Event 4663).  Auditing writes the events; without this rule no
@@ -1207,7 +1569,7 @@ def _build_remote_audit_ps1(share_name: str, sub_path: str) -> str:
         "  $acl.AddAuditRule($rule); Set-Acl $lp $acl;\n"
         "}\n"
         "auditpol /set /subcategory:'File System' /success:enable /failure:enable;\n"
-        "wevtutil sl Security /ms:524288000 /rt:false;\n"
+        "if ((Get-WinEvent -ListLog Security).MaximumSizeInBytes -lt 524288000) { wevtutil sl Security /ms:524288000 /rt:false };\n"
         "Enable-NetFirewallRule -DisplayGroup 'Remote Event Log Management';\n"
     )
 
@@ -1390,7 +1752,7 @@ def _apply_sacl_remote(host: str, unc_path: str, smb_audit_cfg: dict) -> tuple[b
         "    'ContainerInherit,ObjectInherit','None','Success');"
         "  $acl.AddAuditRule($rule);Set-Acl $lp $acl;"
         "  auditpol /set /subcategory:'File System' /success:enable /failure:enable | Out-Null;"
-        "  wevtutil sl Security /ms:524288000 /rt:false | Out-Null;"
+        "  if((Get-WinEvent -ListLog Security).MaximumSizeInBytes -lt 524288000){wevtutil sl Security /ms:524288000 /rt:false | Out-Null};"
         # Open the firewall so the watching PC can actually READ this Security log
         # remotely (Event 4663).  Without this the SACL records events but no
         # remote reader can fetch them, so attribution silently stays 'Unknown'.
@@ -6598,6 +6960,7 @@ def _query_smb_audit(host: str, filepath: str, event_type: str,
                                             and _lar_subj_logon_id_lc in _lar_own_logon_ids
                                         )
                                         
+                                        _LAR_SOLE_TP_WINDOW = 7200.0  # 2 hours — sessions older than this don't count for uniqueness
                                         _lar_sole_tp_window_empty = not any(
                                             abs(d) <= _LAR_SOLE_TP_WINDOW
                                             for (d, _, _, _) in _lar_wq_remote
@@ -11956,17 +12319,22 @@ except ImportError:
     _nu_dispatch_ntfy     = None
 
 
-def _send_email_notification(cfg: dict, subject: str, body: str):
-    """Send an email notification  · delegates to notification_utils when available."""
+def _send_email_notification(cfg: dict, subject: str, body: str) -> dict:
+    """Send an email notification  · delegates to notification_utils when available.
+
+    Returns ``{"ok": bool, "error": str | None}`` so a caller that must tell the
+    user the truth (the "Send Test Email" button) can.  Callers that only fire
+    and forget may ignore the result: failures are logged here.
+    """
     ec = cfg.get("email_config", {})
     if not ec.get("enabled", False):
-        return
+        return {"ok": False, "error": "Email notifications are disabled"}
 
     if _NOTIFICATION_UTILS_AVAILABLE:
         result = _nu_send_email(ec, subject, body)
         if not result["ok"]:
             logger.warning(f"\u26a0 Email notification failed: {result['error']}")
-        return
+        return result
 
     # Fallback inline SMTP implementation
     smtp_host = ec.get("smtp_host", "").strip()
@@ -11979,7 +12347,7 @@ def _send_email_notification(cfg: dict, subject: str, body: str):
 
     if not smtp_host or not to_addr:
         logger.warning("\u26a0 Email notification skipped \u2014 smtp_host or to_addr not configured")
-        return
+        return {"ok": False, "error": "smtp_host or to_addr not configured"}
 
     try:
         import smtplib, ssl as _ssl
@@ -11992,6 +12360,7 @@ def _send_email_notification(cfg: dict, subject: str, body: str):
         msg["Subject"] = subject
         msg.attach(MIMEText(body, "plain"))
 
+        tls_active = bool(use_ssl)
         if use_ssl:
             ctx = _ssl.create_default_context()
             server = smtplib.SMTP_SSL(smtp_host, smtp_port, context=ctx, timeout=30)
@@ -12002,15 +12371,28 @@ def _send_email_notification(cfg: dict, subject: str, body: str):
                 ctx = _ssl.create_default_context()
                 server.starttls(context=ctx)
                 server.ehlo()
+                tls_active = True
 
         if username and password:
+            _h = smtp_host.strip("[]").lower()
+            _loopback = _h in ("localhost", "::1") or _h.startswith("127.")
+            if not (tls_active or _loopback
+                    or ec.get("smtp_allow_insecure_auth", False) is True):
+                server.close()
+                _err = ("The mail server does not offer STARTTLS, so the password "
+                        "was NOT sent (it would travel unencrypted). Use port 587 or "
+                        "465, or allow unencrypted login for a trusted internal relay.")
+                logger.warning(f"\u26a0 Email notification failed: {_err}")
+                return {"ok": False, "error": _err}
             server.login(username, password)
 
         server.sendmail(from_addr, to_addr, msg.as_string())
         server.quit()
         logger.info(f"\U0001f4e7 Email notification sent to {to_addr}: {subject}")
+        return {"ok": True, "error": None}
     except Exception as e:
         logger.warning(f"\u26a0 Email notification failed: {e}")
+        return {"ok": False, "error": str(e)}
 
 
 def _send_webhook(cfg: dict, result: dict):
@@ -12439,7 +12821,8 @@ class BackupWorker(QThread):
                 try:
                     _last_ff = _dt.datetime.fromisoformat(_last_ff_str.replace("Z", "+00:00"))
                     _last_ff = _last_ff.replace(tzinfo=None)  # work in naive UTC
-                    _elapsed_days = (_dt.datetime.utcnow() - _last_ff).days
+                    _elapsed_days = (_dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
+                                     - _last_ff).days
                     _do_force_full = _elapsed_days >= _force_full_interval
                 except Exception:
                     _do_force_full = True  # unparseable timestamp → force full to be safe
@@ -12449,13 +12832,22 @@ class BackupWorker(QThread):
                     f"discarding snapshot to run a full backup."
                 )
                 snapshot = {}
-                # Record the timestamp so the interval resets from today
-                for _ww in cfg.get("watches", []):
+                # Record the timestamp so the interval resets from today.
+                # Only this ONE field is written, on a FRESH copy of config.json
+                # under the config lock.  This worker holds the cfg object it was
+                # constructed with, which can predate a sibling watch's
+                # last_backup / backup_count reaching disk (see
+                # config_manager.update_watch_snapshot); saving that whole stale
+                # copy back reset the sibling's stats to "Never backed up".
+                _ff_stamp = (_dt.datetime.now(_dt.timezone.utc)
+                             .replace(tzinfo=None).isoformat() + "Z")
+                for _ww in cfg.get("watches", []):      # keep the live copy consistent
                     if _ww["id"] == w["id"]:
-                        _ww["last_force_full_at"] = _dt.datetime.utcnow().isoformat() + "Z"
+                        _ww["last_force_full_at"] = _ff_stamp
                         break
                 try:
-                    config_manager.save(cfg)
+                    config_manager.update_watch_fields(
+                        w["id"], last_force_full_at=_ff_stamp)
                 except Exception:
                     pass  # non-fatal; next run will re-evaluate based on stale timestamp
 
@@ -12480,7 +12872,7 @@ class BackupWorker(QThread):
         _is_network_source = (
             _src_path_str.startswith("\\\\") or   # UNC  \\host\share
             _src_path_str.startswith("//") or         # POSIX-style UNC
-            w.get("type", "local") not in ("local",)  # SFTP / FTP / WebDAV
+            w.get("type", "local") not in ("local",)  # SFTP / FTP
         )
         if snapshot and not _is_network_source:
             try:
@@ -12564,17 +12956,33 @@ class BackupWorker(QThread):
         _estimated_scan_total = len(snapshot)   # 0 on first backup
         _scan_count: list = [0]
         _scan_start: list = [_time_mod.time()]
+        # Throttle: the scan calls scan_cb once per file (tens of thousands of
+        # times) and every emit is a cross-thread UI update.  The cancel check and
+        # the counter still run for every file; the UI gets at most ~4 updates/s.
+        _SCAN_UI_MIN_GAP = 0.25
+        _scan_last_emit: list = [0.0]
 
         def scan_cb(fname):
             """Called for each file during snapshot scan."""
             if self._stop_event.is_set():
                 raise InterruptedError("Backup cancelled by user")
             _scan_count[0] += 1
+            _now = _time_mod.time()
+            if _scan_count[0] > 1 and _now - _scan_last_emit[0] < _SCAN_UI_MIN_GAP:
+                return
+            _scan_last_emit[0] = _now
             # If we've already found more files than the old snapshot had,
             # the snapshot was stale — stop using it as the total estimate.
             _est = _estimated_scan_total if _scan_count[0] <= _estimated_scan_total else 0
-            elapsed = _time_mod.time() - _scan_start[0]
+            elapsed = _now - _scan_start[0]
             self.progress.emit(_scan_count[0], _est, fname, elapsed, True, 0, 0)
+
+        def dest_scan_cb(n_files, n_dirs):
+            """Progress of the destination listing that follows the source scan."""
+            if self._stop_event.is_set():
+                raise InterruptedError("Backup cancelled by user")
+            self.progress.emit(n_files, 0, "\x00dest\x00", _time_mod.time() - _scan_start[0],
+                               True, 0, 0)
 
         # Honour the bandwidth throttle setting.
         # Per-watch value (max_backup_mbps > 0) takes precedence over the global cfg value.
@@ -12623,8 +13031,6 @@ class BackupWorker(QThread):
                         _cloud_cfg = {**cfg.get("dest_ftp", {}), "_dest_type": _dest_type}
                     elif _dest_type == "https":
                         _cloud_cfg = {**cfg.get("dest_https", {}), "_dest_type": "https"}
-                    elif _dest_type == "webdav":
-                        _cloud_cfg = {**cfg.get("dest_webdav", {}), "_dest_type": "webdav"}
                     elif _dest_type == "rclone":
                         _cloud_cfg = {**cfg.get("dest_rclone", {}), "_dest_type": "rclone"}
                     elif _dest_type == "gdrive":
@@ -12653,7 +13059,6 @@ class BackupWorker(QThread):
                 # ── Resolve source type and credentials ───────────────────────
                 _src_type = w.get("type", "local")
 
-                _src_webdav_cfg = w.get("webdav_cfg", {}) if _src_type == "webdav" else None
                 _src_sftp_cfg   = w.get("sftp_cfg", {}) if _src_type in ("sftp", "ftps") else None
                 _src_ftp_cfg    = w.get("ftp_cfg", {}) if _src_type == "ftp" else None
 
@@ -12667,6 +13072,7 @@ class BackupWorker(QThread):
                     incremental       = bool(snapshot),
                     progress_cb       = cb,
                     scan_cb           = scan_cb,
+                    dest_scan_cb      = dest_scan_cb,
                     exclude_patterns  = w.get("exclude_patterns", []),
                     compress          = w.get("compression", False),
                     encrypt_key       = w.get("encrypt_key") or None,
@@ -12685,7 +13091,6 @@ class BackupWorker(QThread):
                     source_type       = _src_type,
                     source_sftp_cfg   = _src_sftp_cfg,
                     source_ftp_cfg    = _src_ftp_cfg,
-                    source_webdav_cfg = _src_webdav_cfg,
                     verify_after      = self.verify_after,
                     force_robocopy    = w.get("force_robocopy", False),
                 )
@@ -12731,133 +13136,6 @@ class BackupWorker(QThread):
                 pass
         self.finished.emit(result)
 
-    def _submit(self):
-        try:
-            self._do_submit()
-        except Exception as e:
-            self.error_lbl.setText(tr("Unexpected error: {err}", err=e))
-
-    def _do_submit(self):
-        name = self.name_input.text().strip()
-
-        # Name: required
-        if not name:
-            self.error_lbl.setText(tr("Name is required."))
-            return
-
-        src_idx   = self.source_type.currentIndex()
-        # idx 0=Local, 1=WebDAV, 2=SFTP, 3=FTPS, 4=FTP
-        is_webdav = src_idx == 1
-        is_sftp   = src_idx in (2, 3)
-        is_ftp    = src_idx == 4
-
-        if is_webdav:
-            path_str = self.webdav_url.text().strip()
-            if not path_str:
-                self.error_lbl.setText(tr("WebDAV URL is required."))
-                return
-            if not path_str.startswith(("http://", "https://")):
-                self.error_lbl.setText(tr("WebDAV URL must start with http:// or https://"))
-                return
-            if not self.webdav_user.text().strip():
-                self.error_lbl.setText(tr("WebDAV username is required."))
-                return
-        elif is_sftp:
-            if not self.src_sftp_host.text().strip():
-                self.error_lbl.setText(tr("SFTP host is required."))
-                return
-            if not self.src_sftp_user.text().strip():
-                self.error_lbl.setText(tr("SFTP username is required."))
-                return
-            if not self.src_sftp_path.text().strip():
-                self.error_lbl.setText(tr("SFTP remote path is required."))
-                return
-            path_str = self.src_sftp_path.text().strip()
-        elif is_ftp:
-            if not self.src_ftp_host.text().strip():
-                self.error_lbl.setText(tr("FTP host is required."))
-                return
-            if not self.src_ftp_user.text().strip():
-                self.error_lbl.setText(tr("FTP username is required."))
-                return
-            if not self.src_ftp_path.text().strip():
-                self.error_lbl.setText(tr("FTP remote path is required."))
-                return
-            path_str = self.src_ftp_path.text().strip()
-        else:
-            # Local, Mapped Drive, or UNC path — all use the same path_input
-            path_str = self.path_input.text().strip()
-
-        self.error_lbl.setText("")
-
-        # Remote sources (SFTP/FTPS/FTP/WebDAV) — skip local filesystem validation
-        if is_sftp or is_ftp or is_webdav:
-            self.accept()
-            return
-
-        if self._validate_and_warn(path_str, name):
-            self.accept()
-
-
-    def get_values(self):
-        src_idx   = self.source_type.currentIndex()
-        # idx 0=Local, 1=WebDAV, 2=SFTP, 3=FTPS, 4=FTP
-        is_webdav = src_idx == 1
-        is_sftp   = src_idx in (2, 3)
-        is_ftps   = src_idx == 3
-        is_ftp    = src_idx == 4
-
-        if is_webdav:
-            path     = self.webdav_url.text().strip()
-            src_type = "webdav"
-        elif is_sftp:
-            path     = self.src_sftp_path.text().strip()
-            src_type = "ftps" if is_ftps else "sftp"
-        elif is_ftp:
-            path     = self.src_ftp_path.text().strip()
-            src_type = "ftp"
-        else:
-            # Local, Mapped Drive, or UNC path — all treated as local
-            path     = self.path_input.text().strip()
-            src_type = "local"
-
-        excl = [
-            ln.strip() for ln in self.add_excl_edit.toPlainText().splitlines()
-            if ln.strip()
-        ]
-
-        return {
-            "name":             self.name_input.text().strip(),
-            "path":             path,
-            "interval_min":     self.interval_spin.value(),
-            "compression":      self.compress_combo.currentData(),
-            "sync_mode":        True,
-            "destination":      self.dest_input.text().strip(),
-            "source_type":      src_type,            "is_webdav":        is_webdav,
-            "webdav_user":      self.webdav_user.text().strip() if is_webdav else "",
-            "webdav_pass":      self.webdav_pass.text() if is_webdav else "",
-            "is_sftp":          is_sftp,
-            "sftp_host":        self.src_sftp_host.text().strip() if is_sftp else "",
-            "sftp_port":        self.src_sftp_port.value() if is_sftp else 22,
-            "sftp_user":        self.src_sftp_user.text().strip() if is_sftp else "",
-            "sftp_pass":        self.src_sftp_pass.text() if is_sftp else "",
-            "sftp_path":        self.src_sftp_path.text().strip() if is_sftp else "",
-            "sftp_key":         self.src_sftp_key.text().strip() if is_sftp else "",
-            "is_ftp":           is_ftp,
-            "ftp_host":         self.src_ftp_host.text().strip() if is_ftp else "",
-            "ftp_port":         self.src_ftp_port.value() if is_ftp else 21,
-            "ftp_user":         self.src_ftp_user.text().strip() if is_ftp else "",
-            "ftp_pass":         self.src_ftp_pass.text() if is_ftp else "",
-            "ftp_path":         self.src_ftp_path.text().strip() if is_ftp else "",
-            # Advanced fields (from "More Options…" expander)
-            "schedule_times":   self.add_schedule_widget.get_entries(),
-            "max_file_size_mb": self.add_max_file_size_spin.value(),
-            "exclude_patterns": excl,
-            "encrypt_key":      self.add_encrypt_input.text().strip(),
-            "pre_backup_cmd":   self.add_pre_cmd_input.text().strip(),
-            "post_backup_cmd":  self.add_post_cmd_input.text().strip(),
-            "force_robocopy":   self.force_robocopy_check.isChecked(),
-        }
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -12867,11 +13145,7 @@ class BackupWorker(QThread):
 class _DestinationEntryDialog(QDialog):
     """Small dialog to configure one extra backup destination for the multi-dest list."""
 
-    # Destination types offered to the user.  WebDAV is deliberately absent:
-    # the backend still implements it end-to-end (transport_utils.upload_to_webdav,
-    # test_webdav_connection, credential_store.*_webdav_password) and every WebDAV
-    # widget below is still built — it is simply not offered as a NEW choice.
-    # To bring it back, move the entry out of _HIDDEN_TYPE_LABELS and back here.
+    # Destination types offered to the user.
     _TYPE_LABELS = [
         ("sftp",   "SFTP"),
         ("ftps",   "FTPS"),
@@ -12881,9 +13155,7 @@ class _DestinationEntryDialog(QDialog):
     ]
 
     # Types hidden from the dropdown but still honoured when already configured.
-    _HIDDEN_TYPE_LABELS = {
-        "webdav": "WebDAV / Nextcloud",
-    }
+    _HIDDEN_TYPE_LABELS: dict = {}
 
     def __init__(self, parent=None, existing: dict = None):
         super().__init__(parent)
@@ -12982,29 +13254,6 @@ class _DestinationEntryDialog(QDialog):
         form.addRow("", self._https_widget)
         self._https_widget.setVisible(False)
 
-        # ── WebDAV / Nextcloud ────────────────────────────────────────────────
-        self._webdav_widget = QWidget()
-        wl2 = QFormLayout(self._webdav_widget)
-        wl2.setContentsMargins(0, 0, 0, 0); wl2.setSpacing(4)
-        self._wdav_url  = QLineEdit(); self._wdav_url.setPlaceholderText(tr("https://nextcloud.example.com"))
-        self._wdav_user = QLineEdit(); self._wdav_user.setPlaceholderText(tr("username"))
-        self._wdav_pass = QLineEdit(); self._wdav_pass.setPlaceholderText(tr("password"))
-        self._wdav_pass.setEchoMode(QLineEdit.EchoMode.Password)
-        self._wdav_path = QLineEdit(); self._wdav_path.setPlaceholderText(tr("/backups"))
-        self._wdav_root = QLineEdit(); self._wdav_root.setPlaceholderText(tr("/remote.php/dav/files/username/"))
-        self._wdav_ssl  = QCheckBox(tr("Verify SSL certificate")); self._wdav_ssl.setChecked(True)
-        wl2.addRow(tr("URL:"), self._wdav_url);       wl2.addRow(tr("User:"), self._wdav_user)
-        wl2.addRow(tr("Password:"), self._wdav_pass); wl2.addRow(tr("Remote Path:"), self._wdav_path)
-        wl2.addRow(tr("DAV Root:"), self._wdav_root); wl2.addRow("", self._wdav_ssl)
-        
-        # Test button for WebDAV
-        self._webdav_test_btn = QPushButton(tr("Test Connection"))
-        self._webdav_test_btn.clicked.connect(self._test_webdav_connection)
-        wl2.addRow("", self._webdav_test_btn)
-        
-        form.addRow("", self._webdav_widget)
-        self._webdav_widget.setVisible(False)
-
         # ── rclone ────────────────────────────────────────────────────────────
         self._rclone_widget = QWidget()
         rl2 = QFormLayout(self._rclone_widget)
@@ -13072,7 +13321,6 @@ class _DestinationEntryDialog(QDialog):
         self._sftp_widget.setVisible(type_key in ("sftp", "ftps"))
         self._ftp_widget.setVisible(type_key == "ftp")
         self._https_widget.setVisible(type_key == "https")
-        self._webdav_widget.setVisible(type_key == "webdav")
         self._rclone_widget.setVisible(type_key == "rclone")
         if type_key == "sftp":
             self._sftp_port.setValue(22)
@@ -13105,13 +13353,6 @@ class _DestinationEntryDialog(QDialog):
             self._https_url.setText(cfg.get("url", ""))
             self._https_token.setText(cfg.get("token", ""))
             self._https_ssl.setChecked(cfg.get("verify_ssl", True))
-        elif type_key == "webdav":
-            self._wdav_url.setText(cfg.get("url", ""))
-            self._wdav_user.setText(cfg.get("username", ""))
-            self._wdav_pass.setText(cfg.get("password", ""))
-            self._wdav_path.setText(cfg.get("remote_path", ""))
-            self._wdav_root.setText(cfg.get("webdav_root", ""))
-            self._wdav_ssl.setChecked(cfg.get("verify_ssl", True))
         elif type_key == "rclone":
             self._rclone_remote.setText(cfg.get("remote", ""))
             self._rclone_path.setText(cfg.get("path", ""))
@@ -13155,17 +13396,6 @@ class _DestinationEntryDialog(QDialog):
                 "use_tls": False,
             }
 
-            if not path:
-                return {}
-            config = {
-                "path": path,
-                "server": "",
-                "share": "",
-                "username": "",
-                "password": "",
-                "remote_path": "",
-            }
-
         elif type_key == "https":
             url = self._https_url.text().strip()
             if not url:
@@ -13174,19 +13404,6 @@ class _DestinationEntryDialog(QDialog):
                 "url": url,
                 "token": self._https_token.text(),
                 "verify_ssl": self._https_ssl.isChecked(),
-            }
-
-        elif type_key == "webdav":
-            url = self._wdav_url.text().strip()
-            if not url:
-                return {}
-            config = {
-                "url": url,
-                "username": self._wdav_user.text().strip(),
-                "password": self._wdav_pass.text(),
-                "remote_path": self._wdav_path.text().strip() or "/backups",
-                "webdav_root": self._wdav_root.text().strip(),
-                "verify_ssl": self._wdav_ssl.isChecked(),
             }
 
         elif type_key == "rclone":
@@ -13272,30 +13489,6 @@ class _DestinationEntryDialog(QDialog):
         else:
             QMessageBox.critical(self, tr("HTTPS  ·  Failed"),
                 tr("Could not reach endpoint:\n\n{p0}", p0=result.get('error', 'Unknown error')))
-
-    def _test_webdav_connection(self):
-        cfg = {
-            "url":         self._wdav_url.text().strip(),
-            "username":    self._wdav_user.text().strip(),
-            "password":    self._wdav_pass.text(),
-            "webdav_root": self._wdav_root.text().strip(),
-            "verify_ssl":  self._wdav_ssl.isChecked(),
-        }
-        if not cfg["url"]:
-            QMessageBox.warning(self, tr("Missing"), tr("Please enter the WebDAV URL first."))
-            return
-        try:
-            from transport_utils import test_webdav_connection
-            result = test_webdav_connection(cfg)
-        except Exception as e:
-            QMessageBox.critical(self, tr("WebDAV Test Failed"), str(e))
-            return
-        if result.get("ok"):
-            QMessageBox.information(self, tr("WebDAV  ·  Connected ✓"),
-                tr("WebDAV server reachable:\n{p0}\n\nPROPFIND succeeded \u2014 credentials and URL are correct.", p0=cfg['url']))
-        else:
-            QMessageBox.critical(self, tr("WebDAV  ·  Failed"),
-                tr("Could not connect:\n\n{p0}\n\nTips:\n\u2022 Nextcloud DAV root: /remote.php/dav/files/<USERNAME>/\n\u2022 ownCloud DAV root: /remote.php/webdav/\n\u2022 Plain WebDAV: leave DAV root empty", p0=result.get('error', 'Unknown error')))
 
     # ── rclone helpers ─────────────────────────────────────────────────────
 
@@ -14276,14 +14469,14 @@ class EditWatchDialog(QDialog):
             QApplication.clipboard().setText(key)
             QMessageBox.information(
                 self, tr("Key Generated"),
-                tr("A new encryption key has been generated and copied to your clipboard.\n\n\u26a0 IMPORTANT: Save this key somewhere safe!\nWithout it you cannot restore your encrypted backups.\n\n{p0}", p0=key)
+                tr("A new encryption key has been generated and copied to your clipboard.\n\n\u26a0 IMPORTANT: Save this key somewhere safe!\nWithout it the encrypted watch data cannot be opened later.\n\n{p0}", p0=key)
             )
         except Exception as e:
             self.error_lbl.setText(tr("Key generation failed: {err}", err=e))
 
     def _rotate_key(self):
         """Rotate the encryption key: re-encrypt all existing backups for this watch."""
-        from PyQt6.QtWidgets import QDialog, QVBoxLayout, QFormLayout, QLineEdit, QLabel, QDialogButtonBox, QProgressDialog
+        from PyQt6.QtWidgets import QDialog, QVBoxLayout, QFormLayout, QLineEdit, QLabel, QProgressDialog
         from PyQt6.QtCore import Qt
 
         old_key = self.watch.get("encrypt_key", "").strip()
@@ -14377,40 +14570,76 @@ class EditWatchDialog(QDialog):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        progress = QProgressDialog("Rotating encryption key…", None, 0, len(backups), self)
+        progress = QProgressDialog(tr("Rotating encryption key…"), None, 0, len(backups), self)
         progress.setWindowTitle(tr("Key Rotation"))
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setValue(0)
         progress.show()
 
+        # Every snapshot is itself rotated all-or-nothing by the engine.  Across
+        # snapshots we stop at the first failure and put the ones already done
+        # back on the old key, so the watch never ends up with backups split
+        # between two keys.
+        from PyQt6.QtWidgets import QApplication
         errors = []
+        rotated = []          # snapshot dirs now encrypted with the NEW key
         for i, b in enumerate(backups):
             bd = b.get("backup_dir", "")
             if not bd:
                 continue
             progress.setLabelText(tr("Rotating snapshot {i}/{total}…", i=i+1, total=len(backups)) + f"\n{bd}")
-            from PyQt6.QtWidgets import QApplication
             QApplication.processEvents()
 
             def _prog(rel, idx, total, _i=i, _total=len(backups)):
                 pass  # per-file progress would need a nested dialog; omit for simplicity
 
             result = backup_engine.rotate_encryption_key(bd, old_key, new_key, _prog)
-            if not result.get("ok"):
+            if result.get("ok"):
+                rotated.append(bd)
+            elif result.get("not_encrypted"):
+                pass      # e.g. a snapshot from before encryption was enabled
+            else:
                 errors.extend(result.get("errors", []))
+                break
             progress.setValue(i + 1)
             QApplication.processEvents()
 
+        not_restored = []
+        if errors:
+            for bd in reversed(rotated):
+                progress.setLabelText(bd)
+                QApplication.processEvents()
+                res = backup_engine.rotate_encryption_key(bd, new_key, old_key)
+                if not res.get("ok"):
+                    not_restored.append(bd)
+                    errors.append(tr("Could not put back on the old key: {p0}", p0=bd))
+                    errors.extend(res.get("errors", []))
+
         progress.close()
 
+        def _error_text():
+            return ("\n".join(errors[:10]) +
+                    (tr("\n…and {p0} more", p0=len(errors) - 10) if len(errors) > 10 else ""))
+
+        if errors and not_restored:
+            # Mixed state: keep the old key in the field, show both keys.
+            QMessageBox.critical(self, tr("Key Rotation — Action Needed"),
+                tr("Key rotation failed and {p0} snapshot(s) could not be put back on the old key. "
+                   "Keep BOTH keys until this is resolved.\n\nOld key: {p1}\nNew key: {p2}\n\n",
+                   p0=len(not_restored), p1=old_key, p2=new_key) + _error_text())
+            return
         if errors:
-            QMessageBox.warning(self, tr("Key Rotation — Partial Errors"),
-                f"Key rotation completed with {len(errors)} error(s):\n\n" +
-                "\n".join(errors[:10]) +
-                (f"\n…and {len(errors)-10} more" if len(errors) > 10 else ""))
-        else:
+            QMessageBox.warning(self, tr("Key Rotation Failed"),
+                tr("Key rotation failed. No backup was changed and the old key is still in use.\n\n")
+                + _error_text())
+            return
+
+        if rotated:
             QMessageBox.information(self, tr("Key Rotation Complete"),
-                tr("All {p0} snapshot(s) re-encrypted successfully.\n\nNew key has been placed in the field \u2014 click Save Changes to apply.", p0=len(backups)))
+                tr("All {p0} snapshot(s) re-encrypted successfully.\n\nNew key has been placed in the field \u2014 click Save Changes to apply.", p0=len(rotated)))
+        else:
+            QMessageBox.information(self, tr("Key Rotation"),
+                tr("No encrypted snapshots were found \u2014 key updated in the field.\nClick Save Changes to apply."))
 
         self.encrypt_input.setText(new_key)
         self.encrypt_input.setEchoMode(QLineEdit.EchoMode.Normal)
@@ -14460,6 +14689,10 @@ class EditWatchDialog(QDialog):
             "!" + ln.strip() for ln in self.incl_edit.toPlainText().splitlines()
             if ln.strip()
         ]
+        # A rule typed as a full path (D:\backups\test2) never matched anything:
+        # rules are matched below the source folder.  Convert it, and remember
+        # the ones that cannot work so the caller can say so.
+        excl, self.exclude_problems = _normalize_exclusions(excl, self.watch.get("path", ""))
         combined_patterns = excl + incl
         tags = [t.strip() for t in self.tags_input.text().split(",") if t.strip()]
         destinations = []
@@ -14526,10 +14759,8 @@ class AddWatchDialog(QDialog):
         _submit_btn     QPushButton
     """
 
-    # WebDAV is not offered as a source type.  The backend and the WebDAV input
-    # widgets below still exist; restore the ("WebDAV", "webdav") entry here to
-    # re-enable it.  Every read of this list resolves the key via _SOURCE_TYPES[idx],
-    # so entries can be added/removed without breaking the other protocols.
+    # Every read of this list resolves the key via _SOURCE_TYPES[idx], so entries
+    # can be added/removed without breaking the other protocols.
     _SOURCE_TYPES = [
         ("Local / Mapped Drive", "local"),
         ("SFTP / FTPS",          "sftp"),
@@ -14607,7 +14838,7 @@ class AddWatchDialog(QDialog):
         self.source_type = QComboBox()
         for label, _ in self._SOURCE_TYPES:
             # Display-only; the value is read via currentIndex() (never currentText()),
-            # so translating the visible label is safe. Protocol names (WebDAV/SFTP/FTP)
+            # so translating the visible label is safe. Protocol names (SFTP/FTP)
             # fall through untranslated; "Local / Mapped Drive" gets a JA string.
             self.source_type.addItem(tr(label))
         self.source_type.currentIndexChanged.connect(self._on_source_type_changed)
@@ -14630,24 +14861,6 @@ class AddWatchDialog(QDialog):
         _lp.addWidget(_browse_btn)
         _lp.addWidget(self._path_ok_lbl)
         src_layout.addRow(tr("Source path:"), self._local_path_widget)
-
-        # ── WebDAV inline fields ───────────────────────────────────────────────
-        self._webdav_widget = QWidget()
-        _wdv = QFormLayout(self._webdav_widget)
-        _wdv.setContentsMargins(0, 0, 0, 0)
-        _wdv.setSpacing(8)
-        self.webdav_url_input  = QLineEdit()
-        self.webdav_url_input.setPlaceholderText(tr("https://dav.example.com/remote.php/webdav/"))
-        self.webdav_user_input = QLineEdit()
-        self.webdav_user_input.setPlaceholderText(tr("username"))
-        self.webdav_pass_input = QLineEdit()
-        self.webdav_pass_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.webdav_pass_input.setPlaceholderText(tr("password"))
-        _wdv.addRow(tr("URL:"),      self.webdav_url_input)
-        _wdv.addRow(tr("Username:"), self.webdav_user_input)
-        _wdv.addRow(tr("Password:"), self.webdav_pass_input)
-        self._webdav_widget.hide()
-        src_layout.addRow("", self._webdav_widget)
 
         # ── SFTP inline fields ─────────────────────────────────────────────────
         self._sftp_widget = QWidget()
@@ -14937,7 +15150,7 @@ tr("Enter the SMB credentials BackupSys uses to connect to this share.\n"
         self._pending_test_sig = None
         # Re-check readiness whenever a source/destination field or the source
         # type changes.
-        for _glow_fld in (self.name_input, self.path_input, self.webdav_url_input,
+        for _glow_fld in (self.name_input, self.path_input,
                           self.sftp_host_input, self.ftp_host_input, self.dest_input,
                           self.nas_user_input, self.nas_pass_input):
             try:
@@ -14959,8 +15172,6 @@ tr("Enter the SMB credentials BackupSys uses to connect to this share.\n"
             self.source_type,
             # Local path + browse
             self.path_input, _browse_btn,
-            # WebDAV (hidden unless selected)
-            self.webdav_url_input, self.webdav_user_input, self.webdav_pass_input,
             # SFTP (hidden unless selected)
             self.sftp_host_input, self.sftp_port_spin,
             self.sftp_user_input, self.sftp_pass_input, self.sftp_key_input,
@@ -14986,7 +15197,6 @@ tr("Enter the SMB credentials BackupSys uses to connect to this share.\n"
     def _on_source_type_changed(self, index: int):
         _, src = self._SOURCE_TYPES[index]
         self._local_path_widget.setVisible(src == "local")
-        self._webdav_widget.setVisible(src == "webdav")
         self._sftp_widget.setVisible(src == "sftp")
         self._ftp_widget.setVisible(src == "ftp")
         # SMB credentials panel only makes sense for local/UNC paths
@@ -15000,7 +15210,6 @@ tr("Enter the SMB credentials BackupSys uses to connect to this share.\n"
             _src = "local"
         _field = {
             "local":  self.path_input,
-            "webdav": self.webdav_url_input,
             "sftp":   self.sftp_host_input,
             "ftp":    self.ftp_host_input,
         }.get(_src, self.path_input)
@@ -15146,7 +15355,7 @@ tr("Enter the SMB credentials BackupSys uses to connect to this share.\n"
             QApplication.clipboard().setText(key)
             QMessageBox.information(
                 self, tr("Key Generated"),
-                tr("A new encryption key has been generated and copied to your clipboard.\n\n\u26a0 IMPORTANT: Save this key somewhere safe!\nWithout it you cannot restore your encrypted backups.\n\n{p0}", p0=key)
+                tr("A new encryption key has been generated and copied to your clipboard.\n\n\u26a0 IMPORTANT: Save this key somewhere safe!\nWithout it the encrypted watch data cannot be opened later.\n\n{p0}", p0=key)
             )
         except Exception as e:
             self._err_label.setText(tr("Key generation failed: {err}", err=e))
@@ -15163,7 +15372,7 @@ tr("Enter the SMB credentials BackupSys uses to connect to this share.\n"
         ):
             w.textChanged.connect(_d)
         # Source-type specific inputs (may not all exist at connect time, guard each)
-        for attr in ("path_input", "webdav_url_input", "sftp_host_input", "ftp_host_input",
+        for attr in ("path_input", "sftp_host_input", "ftp_host_input",
                      "pre_cmd_input", "post_cmd_input"):
             _w = getattr(self, attr, None)
             if _w is not None:
@@ -15216,12 +15425,6 @@ tr("Enter the SMB credentials BackupSys uses to connect to this share.\n"
                 self._err_label.setText(tr("Source path is required."))
                 self._err_label.show()
                 self.path_input.setFocus()
-                return
-        elif src == "webdav":
-            path = self.webdav_url_input.text().strip()
-            if not path:
-                self._err_label.setText(tr("WebDAV URL is required."))
-                self._err_label.show()
                 return
         elif src == "sftp":
             path = self.sftp_host_input.text().strip()
@@ -15378,14 +15581,14 @@ tr("Enter the SMB credentials BackupSys uses to connect to this share.\n"
 
         if src == "local":
             path = self.path_input.text().strip()
-        elif src == "webdav":
-            path = self.webdav_url_input.text().strip()
         elif src == "sftp":
             path = self.sftp_host_input.text().strip()
         else:
             path = self.ftp_host_input.text().strip()
 
         excl = [ln.strip() for ln in self.excl_edit.toPlainText().splitlines() if ln.strip()]
+        # Full-path rules below the source become relative (see EditWatchDialog).
+        excl, self.exclude_problems = _normalize_exclusions(excl, path if src == "local" else "")
 
         result = {
             "name":             self.name_input.text().strip(),
@@ -15406,14 +15609,9 @@ tr("Enter the SMB credentials BackupSys uses to connect to this share.\n"
             "nas_pass":         self.nas_pass_input.text(),
             
             # remote-source flags
-            "is_webdav":        src == "webdav",
             "is_sftp":          src == "sftp",
             "is_ftp":           src == "ftp",
         }
-
-        if src == "webdav":
-            result["webdav_user"] = self.webdav_user_input.text().strip()
-            result["webdav_pass"] = self.webdav_pass_input.text()
 
         if src == "sftp":
             result["sftp_host"] = self.sftp_host_input.text().strip()
@@ -15655,7 +15853,7 @@ def _fmt_past_ts(iso: str) -> tuple[str, str]:
         from datetime import datetime, timezone, timedelta
         dt = datetime.fromisoformat(iso)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc).astimezone()
+            dt = dt.astimezone()   # naive == local time (config stores datetime.now().isoformat())
         else:
             dt = dt.astimezone()
         now = datetime.now(dt.tzinfo)
@@ -15694,7 +15892,7 @@ def _fmt_future_ts(iso: str) -> tuple[str, str]:
         from datetime import datetime, timezone
         dt = datetime.fromisoformat(iso)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc).astimezone()
+            dt = dt.astimezone()   # naive == local time (config stores datetime.now().isoformat())
         else:
             dt = dt.astimezone()
         now = datetime.now(dt.tzinfo)
@@ -15800,7 +15998,6 @@ class AdminPanel(QDialog):
             tr("FTP"),
             tr("HTTPS API"),
             tr("rclone"),
-            tr("WebDAV / Nextcloud"),
             tr("Google Drive"),
         ])
         self.dest_type_combo.currentIndexChanged.connect(self._on_dest_type_changed)
@@ -15948,29 +16145,6 @@ class AdminPanel(QDialog):
         self.dest_rclone_widget.setVisible(False)
         dg_main.addWidget(self.dest_rclone_widget)
 
-        # ── WebDAV / Nextcloud destination ─────────────────────────────────
-        self.dest_webdav_widget = QWidget()
-        wdvl = QFormLayout(self.dest_webdav_widget)
-        self.webdav_url  = QLineEdit(); self.webdav_url.setPlaceholderText(tr("https://nextcloud.example.com"))
-        self.webdav_user = QLineEdit(); self.webdav_user.setPlaceholderText(tr("username"))
-        self.webdav_pass = QLineEdit(); self.webdav_pass.setPlaceholderText(tr("password")); self.webdav_pass.setEchoMode(QLineEdit.EchoMode.Password)
-        self.webdav_path = QLineEdit(); self.webdav_path.setPlaceholderText(tr("/backups"))
-        self.webdav_root = QLineEdit(); self.webdav_root.setPlaceholderText(tr("/remote.php/dav/files/username/  (Nextcloud)"))
-        self.webdav_ssl  = QCheckBox(tr("Verify SSL certificate")); self.webdav_ssl.setChecked(True)
-        wdv_btn_row = QHBoxLayout()
-        self.webdav_test_btn = QPushButton(tr("Test WebDAV"))
-        self.webdav_test_btn.clicked.connect(self._test_webdav)
-        wdv_btn_row.addWidget(self.webdav_test_btn); wdv_btn_row.addStretch()
-        wdvl.addRow(tr("URL:"),         self.webdav_url)
-        wdvl.addRow(tr("Username:"),    self.webdav_user)
-        wdvl.addRow(tr("Password:"),    self.webdav_pass)
-        wdvl.addRow(tr("Remote path:"), self.webdav_path)
-        wdvl.addRow(tr("DAV root:"),    self.webdav_root)
-        wdvl.addRow("",             self.webdav_ssl)
-        wdvl.addRow("",             wdv_btn_row)
-        self.dest_webdav_widget.setVisible(False)
-        dg_main.addWidget(self.dest_webdav_widget)
-
         # ── Google Drive destination ──────────────────────────────────────────
         self.dest_gdrive_widget = QWidget()
         gdl = QVBoxLayout(self.dest_gdrive_widget)
@@ -15994,7 +16168,7 @@ class AdminPanel(QDialog):
         # The global "Backup Destination" selector is retired: every watch
         # defines its OWN destination(s) in Edit Watch — the local folder
         # ("Destination") plus any number of typed targets under "Additional
-        # Destinations" (SFTP / FTPS / FTP / HTTPS / WebDAV / rclone / Google
+        # Destinations" (SFTP / FTPS / FTP / HTTPS / rclone / Google
         # Drive).  We keep the group's widgets constructed (so _load_values /
         # _save_general and the Test buttons keep working and any legacy global
         # config is preserved on disk) but HIDE the group and show a pointer to
@@ -16137,6 +16311,15 @@ class AdminPanel(QDialog):
         )
         sg.addRow("", self.battery_check)
 
+        # Catch up missed scheduled backups
+        self.catchup_check = QCheckBox(tr("Run a missed scheduled backup when the app starts"))
+        self.catchup_check.setToolTip(
+            tr("If the PC was off (e.g. auto-shutdown) at a scheduled time, run one backup\n"
+               "shortly after the app opens. A slot that already ran is never repeated.")
+        )
+        self.catchup_check.setChecked(True)
+        sg.addRow("", self.catchup_check)
+
         # Remote upload verification
         self.verify_remote_cb = QCheckBox(tr("Verify remote uploads after transfer (SFTP / FTP)"))
         self.verify_remote_cb.setToolTip(
@@ -16198,7 +16381,7 @@ class AdminPanel(QDialog):
         self._run_integrity_btn = QPushButton(tr("🔍  Run Integrity Check Now"))
         self._run_integrity_btn.setToolTip(
             tr("Immediately run an integrity check on all watches, bypassing the\n"
-            "scheduled interval. Useful after a restore or when troubleshooting.")
+            "scheduled interval. Useful after moving or copying backup folders, or when troubleshooting.")
         )
         self._run_integrity_btn.clicked.connect(self._trigger_integrity_check_now)
         integ_layout.addWidget(self._run_integrity_btn)
@@ -16234,7 +16417,11 @@ class AdminPanel(QDialog):
         startup_group = QGroupBox(tr("Startup"))
         stl = QVBoxLayout(startup_group)
         self.startup_check = QCheckBox(tr("Start with Windows (runs in background)"))
-        self.startup_check.stateChanged.connect(self._toggle_startup)
+        # clicked (user action only) + isChecked: PyQt6's stateChanged passes an int
+        # that never equals Qt.CheckState.Checked, so ticking used to call
+        # _set_startup(False) and the box always came back unticked.  Loading the
+        # saved state with setChecked() must not re-register the task either.
+        self.startup_check.clicked.connect(self._toggle_startup)
         stl.addWidget(self.startup_check)
         _startup_note = QLabel(tr("Uncheck this box to stop BackupSys from launching at login."))
         _startup_note.setWordWrap(True)
@@ -16319,8 +16506,8 @@ class AdminPanel(QDialog):
             _is_portable = False
         if _is_portable:
             _pm_label = QLabel(
-                "✅  Portable mode active — all data is stored inside the app folder.\n"
-                f"Data path: {config_manager._DATA_DIR}"
+                tr("✅  Portable mode active — all data is stored inside the app folder.\n"
+                   "Data path: {p0}", p0=config_manager._DATA_DIR)
             )
         else:
             _pm_label = QLabel(
@@ -16347,7 +16534,8 @@ class AdminPanel(QDialog):
         lgl.addWidget(QLabel(tr("Choose your language (applies after restart):")))
         lang_row = QHBoxLayout()
         self.lang_combo = QComboBox()
-        _cur_lang = QSettings(SETTINGS_ORG, SETTINGS_APP).value("language", "ja")
+        # Normalised like set_language() does, so "ja_JP" / " ja " select Japanese.
+        _cur_lang = normalize_language(QSettings(SETTINGS_ORG, SETTINGS_APP).value("language", "ja"))
         for _code, _name in available_languages().items():
             self.lang_combo.addItem(_name, _code)
             if _code == _cur_lang:
@@ -16556,7 +16744,6 @@ class AdminPanel(QDialog):
         _nm_v.addWidget(_nm_lbl)
 
         # Stack: index 0 = empty state, index 1 = table, index 2 = no matches
-        from PyQt6.QtWidgets import QStackedWidget
         self._watch_table_stack = QStackedWidget()
         self._watch_table_stack.addWidget(_empty)             # index 0
         self._watch_table_stack.addWidget(self.watch_table)   # index 1
@@ -16693,6 +16880,13 @@ class AdminPanel(QDialog):
 
         self.email_use_ssl = QCheckBox(tr("Use SSL (port 465)"))
         egl.addRow("", self.email_use_ssl)
+
+        self.email_allow_insecure = QCheckBox(
+            tr("Allow unencrypted login (trusted internal mail relay only)"))
+        self.email_allow_insecure.setToolTip(tr(
+            "Normally the password is only sent over an encrypted connection. "
+            "Tick this only if your mail server offers no STARTTLS and sits on a network you trust."))
+        egl.addRow("", self.email_allow_insecure)
 
         self.email_username = QLineEdit()
         self.email_username.setPlaceholderText(tr("your@email.com"))
@@ -17112,14 +17306,13 @@ class AdminPanel(QDialog):
 
     def _on_dest_type_changed(self, idx: int) -> None:
         """Show/hide destination sub-panels based on combo selection."""
-        # idx 0=Local, 1=SFTP, 2=FTPS, 3=FTP, 4=HTTPS, 5=rclone, 6=WebDAV, 7=GDrive
+        # idx 0=Local, 1=SFTP, 2=FTPS, 3=FTP, 4=HTTPS, 5=rclone, 6=GDrive
         self.dest_local_widget.setVisible(idx == 0)
         self.dest_sftp_widget.setVisible(idx == 1)
         self.dest_ftp_widget.setVisible(idx == 2 or idx == 3)
         self.dest_https_widget.setVisible(idx == 4)
         self.dest_rclone_widget.setVisible(idx == 5)
-        self.dest_webdav_widget.setVisible(idx == 6)
-        self.dest_gdrive_widget.setVisible(idx == 7)
+        self.dest_gdrive_widget.setVisible(idx == 6)
 
     def _browse_dest(self):
         path = QFileDialog.getExistingDirectory(self, "Select Backup Destination")
@@ -17254,7 +17447,7 @@ class AdminPanel(QDialog):
                 return
 
         try:
-            import paramiko
+            import paramiko  # noqa: F401  (needed later to USE the key)
         except ImportError:
             QMessageBox.critical(
                 self, tr("paramiko not installed"),
@@ -17264,9 +17457,22 @@ class AdminPanel(QDialog):
 
         try:
             keys_dir.mkdir(parents=True, exist_ok=True)
-            key = paramiko.Ed25519Key.generate()
-            key.write_private_key_file(str(privkey))
-            pub_line = f"ssh-ed25519 {key.get_base64()} backupsys@{socket.gethostname()}"
+            # paramiko has no Ed25519Key.generate() (the old call raised
+            # AttributeError every time), so generate with `cryptography` and
+            # write a standard OpenSSH key file that paramiko can load.
+            from cryptography.hazmat.primitives import serialization as _ser
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+            _priv = Ed25519PrivateKey.generate()
+            _pem = _priv.private_bytes(
+                _ser.Encoding.PEM, _ser.PrivateFormat.OpenSSH, _ser.NoEncryption())
+            _pub = _priv.public_key().public_bytes(
+                _ser.Encoding.OpenSSH, _ser.PublicFormat.OpenSSH).decode("ascii")
+            if privkey.exists():
+                privkey.unlink()
+            _fd = os.open(str(privkey), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(_fd, "wb") as _fh:
+                _fh.write(_pem)
+            pub_line = f"{_pub} backupsys@{socket.gethostname()}"
             pubkey.write_text(pub_line + "\n", encoding="utf-8")
             self._pubkey_edit.setPlainText(pub_line)
             QMessageBox.information(
@@ -17412,30 +17618,6 @@ class AdminPanel(QDialog):
             QMessageBox.critical(self, tr("HTTPS  ·  Failed"),
                 tr("Could not reach endpoint:\n\n{p0}", p0=result.get('error', 'Unknown error')))
 
-    def _test_webdav(self):
-        cfg = {
-            "url":         self.webdav_url.text().strip(),
-            "username":    self.webdav_user.text().strip(),
-            "password":    self.webdav_pass.text(),
-            "webdav_root": self.webdav_root.text().strip(),
-            "verify_ssl":  self.webdav_ssl.isChecked(),
-        }
-        if not cfg["url"]:
-            QMessageBox.warning(self, tr("Missing"), tr("Please enter the WebDAV URL first."))
-            return
-        try:
-            from transport_utils import test_webdav_connection
-            result = test_webdav_connection(cfg)
-        except Exception as e:
-            QMessageBox.critical(self, tr("WebDAV Test Failed"), str(e))
-            return
-        if result.get("ok"):
-            QMessageBox.information(self, tr("WebDAV  ·  Connected ✓"),
-                tr("WebDAV server reachable:\n{p0}\n\nPROPFIND succeeded \u2014 credentials and URL are correct.", p0=cfg['url']))
-        else:
-            QMessageBox.critical(self, tr("WebDAV  ·  Failed"),
-                tr("Could not connect:\n\n{p0}\n\nTips:\n\u2022 Nextcloud DAV root: /remote.php/dav/files/<USERNAME>/\n\u2022 ownCloud DAV root: /remote.php/webdav/\n\u2022 Plain WebDAV: leave DAV root empty", p0=result.get('error', 'Unknown error')))
-
     def _trigger_integrity_check_now(self):
         """Delegate integrity check to the MainWindow instance (parent)."""
         main_win = self.parent()
@@ -17466,9 +17648,8 @@ class AdminPanel(QDialog):
             "ftp":   3,
             "https": 4,
             "rclone": 5,
-            "webdav": 6,
-            "cloud":  7,
-            "gdrive": 7,
+            "cloud":  6,
+            "gdrive": 6,
         }
         idx     = idx_map.get(dtype, 0)
         self.dest_type_combo.setCurrentIndex(idx)
@@ -17495,19 +17676,10 @@ class AdminPanel(QDialog):
         self.https_url.setText(api.get("url", ""))
         self.https_token.setText(api.get("token", ""))
         self.https_verify_ssl.setChecked(api.get("verify_ssl", True))
-        wdv = self.cfg.get("dest_webdav", {})
-        self.webdav_url.setText(wdv.get("url", ""))
-        self.webdav_user.setText(wdv.get("username", wdv.get("user", "")))
-        self.webdav_pass.setText(credential_store.get_webdav_password(wdv))
-        self.webdav_path.setText(wdv.get("remote_path", "/backups"))
-        self.webdav_root.setText(wdv.get("webdav_root", ""))
-        self.webdav_ssl.setChecked(wdv.get("verify_ssl", True))
-        # Sync dest_type combo for webdav and cloud/gdrive
+        # Sync dest_type combo for cloud/gdrive
         _dt = self.cfg.get("dest_type", "local")
-        if _dt == "webdav":
+        if _dt in ("gdrive", "cloud"):
             self.dest_type_combo.setCurrentIndex(6)
-        elif _dt in ("gdrive", "cloud"):
-            self.dest_type_combo.setCurrentIndex(7)
         self.auto_check.setChecked(self.cfg.get("auto_backup", False))
         unit = self.cfg.get("interval_unit", "minutes")
         self.interval_unit.setCurrentIndex(1 if unit == "seconds" else 0)
@@ -17531,6 +17703,7 @@ class AdminPanel(QDialog):
             pass
         self.metered_check.setChecked(self.cfg.get("pause_on_metered", False))
         self.battery_check.setChecked(self.cfg.get("pause_on_battery", False))
+        self.catchup_check.setChecked(self.cfg.get("schedule_catchup", True))
         self.verify_remote_cb.setChecked(self.cfg.get("verify_remote_uploads", False))
         self.verify_after_cb.setChecked(self.cfg.get("verify_after", False))
         self.retry_check.setChecked(self.cfg.get("auto_retry", False))
@@ -17553,6 +17726,7 @@ class AdminPanel(QDialog):
         self.email_smtp_host.setText(ec.get("smtp_host", ""))
         self.email_smtp_port.setValue(int(ec.get("smtp_port", 587)))
         self.email_use_ssl.setChecked(ec.get("smtp_use_ssl", False))
+        self.email_allow_insecure.setChecked(ec.get("smtp_allow_insecure_auth", False) is True)
         self.email_username.setText(ec.get("username", ""))
         self.email_password.setText(ec.get("password", ""))
         self.email_from.setText(ec.get("from_addr", ""))
@@ -17728,15 +17902,17 @@ class AdminPanel(QDialog):
             _vlay.setSpacing(10)
 
             _msg = QLabel(
-                f"<b>GDRIVE_CLIENT_ID not found.</b><br><br>"
-                f"Create a <code>.env</code> file at:<br>"
-                f"<code>{env_path}</code><br><br>"
-                f"with your Google OAuth credentials:<br>"
-                f"<code>GDRIVE_CLIENT_ID=your_client_id<br>"
-                f"GDRIVE_CLIENT_SECRET=your_client_secret</code><br><br>"
-                f"Don't have credentials yet? "
-                f"Go to <b>console.cloud.google.com</b> → APIs &amp; Services → Credentials "
-                f"→ Create OAuth 2.0 Client ID (Desktop app)."
+                tr(
+                    "<b>GDRIVE_CLIENT_ID not found.</b><br><br>"
+                    "Create a <code>.env</code> file at:<br>"
+                    "<code>{p0}</code><br><br>"
+                    "with your Google OAuth credentials:<br>"
+                    "<code>GDRIVE_CLIENT_ID=your_client_id<br>"
+                    "GDRIVE_CLIENT_SECRET=your_client_secret</code><br><br>"
+                    "Don't have credentials yet? "
+                    "Go to <b>console.cloud.google.com</b> → APIs &amp; Services → Credentials "
+                    "→ Create OAuth 2.0 Client ID (Desktop app)."
+                    , p0=env_path)
             )
             _msg.setWordWrap(True)
             _msg.setOpenExternalLinks(True)
@@ -17866,7 +18042,7 @@ class AdminPanel(QDialog):
 
     def _exchange_gdrive_code(self, code: str, redirect_uri: str):
         """Exchange auth code for access + refresh tokens."""
-        import urllib.request, urllib.parse, json as _json
+        import urllib.request, urllib.parse, json as _json  # noqa: F811 (urllib.parse is not imported at module level)
         data = urllib.parse.urlencode({
             "code":          code,
             "client_id":     self.GDRIVE_CLIENT_ID,
@@ -18167,7 +18343,7 @@ class AdminPanel(QDialog):
                 if n < 0:
                     return "?"
                 for unit in ("B", "KB", "MB", "GB", "TB"):
-                    if n < 1024:
+                    if n < 1024 and (unit == "B" or round(n, 1) < 1024):
                         return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
                     n /= 1024
                 return f"{n:.1f} PB"
@@ -18281,9 +18457,8 @@ class AdminPanel(QDialog):
             # 2. Tray notification
             if hasattr(self, "_tray"):
                 self._tray.showMessage(
-                    f"⚠ {name}  · Reconnect Required",
-                    f"Your {name} token has expired.\n"
-                    f"Open Settings >Cloud tab >Reconnect to continue cloud backups.",
+                    tr("⚠ {p0}  · Reconnect Required", p0=name),
+                    tr("Your {p0} token has expired.\nOpen Settings >Cloud tab >Reconnect to continue cloud backups.", p0=name),
                     QSystemTrayIcon.MessageIcon.Warning, 8000
                 )
             # 3. Log
@@ -18404,6 +18579,7 @@ class AdminPanel(QDialog):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             try:
                 v        = dlg.get_values()
+                _show_exclusion_problems(self, dlg)
                 src_type = v.get("source_type", "local")
                 # Use the watch returned by add_watch() directly — do NOT call
                 # get_watch_by_path() here.  That function returns the *first*
@@ -18431,14 +18607,6 @@ class AdminPanel(QDialog):
                         "pre_backup_cmd":   v.get("pre_backup_cmd", ""),
                         "post_backup_cmd":  v.get("post_backup_cmd", ""),
                     }
-                    # Persist WebDAV source credentials on the watch dict so
-                    # BackupWorker can pass them to run_backup(source_webdav_cfg=…)
-                    if v.get("is_webdav"):
-                        extra_meta["webdav_cfg"] = {
-                            "url":      v["path"],
-                            "username": v.get("webdav_user", ""),
-                            "password": v.get("webdav_pass", ""),
-                        }
                     # Persist SFTP/FTPS source credentials
                     if v.get("is_sftp"):
                         extra_meta["sftp_cfg"] = {
@@ -18778,6 +18946,7 @@ class AdminPanel(QDialog):
 
         if dlg.exec() == QDialog.DialogCode.Accepted:
             v = dlg.get_values()
+            _show_exclusion_problems(self, dlg)
             try:
                 config_manager.update_watch_meta(
                     self.cfg, wid,
@@ -18843,27 +19012,37 @@ class AdminPanel(QDialog):
     def _refresh_watch_table(self):
         self.watch_table.setRowCount(0)
         watches = self.cfg.get("watches", [])
+        # FIX: six columns (Status, Duration, Next Backup, Runs, Failed, Size) were
+        # always blank — the cells read keys ("status", "duration", "runs", "failed",
+        # "size", "next_backup") that config.json never contains.  Use the real keys
+        # and the backup history.
+        try:
+            _hist = config_manager.load_backup_history() if BACKEND_AVAILABLE else []
+        except Exception:
+            _hist = []
+        _hstats = _watch_history_stats(_hist)
         for row, w in enumerate(watches):
+            _rv = _watch_row_values(w, _hstats)
             self.watch_table.insertRow(row)
             _name_item = QTableWidgetItem(w.get("name", ""))
             _name_item.setData(Qt.ItemDataRole.UserRole, w["id"])
             self.watch_table.setItem(row, 0, _name_item)
             self.watch_table.setItem(row, 1, QTableWidgetItem(w.get("path", "")))
-            self.watch_table.setItem(row, 2, QTableWidgetItem(w.get("status", "")))
+            self.watch_table.setItem(row, 2, QTableWidgetItem(_rv["status"]))
             _lb_display, _lb_tip = _fmt_past_ts(w.get("last_backup", ""))
             _lb_item = QTableWidgetItem(_lb_display)
             if _lb_tip:
                 _lb_item.setToolTip(_lb_tip)
             self.watch_table.setItem(row, 3, _lb_item)
-            self.watch_table.setItem(row, 4, QTableWidgetItem(str(w.get("duration", ""))))
-            _nb_display, _nb_tip = _fmt_future_ts(w.get("next_backup", ""))
+            self.watch_table.setItem(row, 4, QTableWidgetItem(_rv["duration"]))
+            _nb_display, _nb_tip = _fmt_future_ts(_next_run_iso(self.cfg, w))
             _nb_item = QTableWidgetItem(_nb_display)
             if _nb_tip:
                 _nb_item.setToolTip(_nb_tip)
             self.watch_table.setItem(row, 5, _nb_item)
-            self.watch_table.setItem(row, 6, QTableWidgetItem(str(w.get("runs", ""))))
-            self.watch_table.setItem(row, 7, QTableWidgetItem(str(w.get("failed", ""))))
-            self.watch_table.setItem(row, 8, QTableWidgetItem(w.get("size", "")))
+            self.watch_table.setItem(row, 6, QTableWidgetItem(_rv["runs"]))
+            self.watch_table.setItem(row, 7, QTableWidgetItem(_rv["failed"]))
+            self.watch_table.setItem(row, 8, QTableWidgetItem(_rv["size"]))
             self.watch_table.setItem(row, 9, QTableWidgetItem(w.get("history", "")))
             self.watch_table.setItem(row, 10, QTableWidgetItem(w.get("destination", "")))
 
@@ -18954,6 +19133,7 @@ class AdminPanel(QDialog):
         ec["smtp_host"]        = self.email_smtp_host.text().strip()
         ec["smtp_port"]        = self.email_smtp_port.value()
         ec["smtp_use_ssl"]     = self.email_use_ssl.isChecked()
+        ec["smtp_allow_insecure_auth"] = self.email_allow_insecure.isChecked()
         ec["username"]         = self.email_username.text().strip()
         ec["password"]         = self.email_password.text()
         ec["from_addr"]        = self.email_from.text().strip()
@@ -18971,6 +19151,7 @@ class AdminPanel(QDialog):
             "smtp_host":    self.email_smtp_host.text().strip(),
             "smtp_port":    self.email_smtp_port.value(),
             "smtp_use_ssl": self.email_use_ssl.isChecked(),
+            "smtp_allow_insecure_auth": self.email_allow_insecure.isChecked(),
             "username":     self.email_username.text().strip(),
             "password":     self.email_password.text(),
             "from_addr":    self.email_from.text().strip(),
@@ -18983,11 +19164,17 @@ class AdminPanel(QDialog):
         try:
             # Use the local _send_email_notification function with test subject/body
             test_cfg = {"email_config": ec}
-            _send_email_notification(
+            result = _send_email_notification(
                 test_cfg,
                 "BackupSys — test email",
                 "This is a test email from BackupSys.\n\nEmail notifications are working correctly."
             )
+            # _send_email_notification never raises; it used to return nothing,
+            # so this dialog claimed "Test Email Sent" even when sending failed.
+            if not result.get("ok"):
+                QMessageBox.critical(self, tr("Test Failed"),
+                                     str(result.get("error") or "unknown error"))
+                return
             QMessageBox.information(
                 self, tr("Test Email Sent"),
                 tr("Test email sent to {p0}.\nCheck your inbox (and spam folder).", p0=to)
@@ -19178,7 +19365,7 @@ class AdminPanel(QDialog):
         """Load (or reload) the full log file into the viewer."""
         try:
             if not self._log_file_path.exists():
-                self._log_viewer.setPlainText(f"Log file not found:\n{self._log_file_path}")
+                self._log_viewer.setPlainText(tr("Log file not found:\n{p0}", p0=self._log_file_path))
                 self._log_raw_lines = []
                 self._log_last_mtime = 0.0
                 return
@@ -19188,7 +19375,7 @@ class AdminPanel(QDialog):
             self._log_raw_lines = content.splitlines()
             self._apply_log_filter(self._log_filter_input.text())
         except Exception as e:
-            self._log_viewer.setPlainText(f"Error reading log: {e}")
+            self._log_viewer.setPlainText(tr("Error reading log file: {p0}", p0=e))
 
     def _poll_log_file(self):
         """Called every 3 s — only reload if the file has changed on disk."""
@@ -19291,10 +19478,12 @@ class AdminPanel(QDialog):
         code = self.lang_combo.currentData()
         name = self.lang_combo.currentText()
         s = QSettings(SETTINGS_ORG, SETTINGS_APP)
-        if s.value("language", "ja") == code:
+        if normalize_language(s.value("language", "ja")) == code:
             return  # no actual change
         s.setValue("language", code)
         s.sync()
+        if code == get_language():
+            return  # switched back to the language that is already running
         resp = QMessageBox.question(
             self,
             tr("Language changed"),
@@ -19307,13 +19496,30 @@ class AdminPanel(QDialog):
             self._restart_app()
 
     def _restart_app(self):
-        """Relaunch BackupSys (used to apply a language change)."""
+        """Relaunch BackupSys (used to apply a language change).
+
+        Shuts down the same way the tray "Quit" does (stop watchers, save the
+        change history, hide the tray icon) instead of killing the process with
+        os._exit(), which dropped unsaved history and killed a running backup.
+        The new process is started with --restarted so it waits for this
+        instance to release the single-instance lock.
+        """
+        win = self.parent()
+        if win is not None and getattr(win, "_workers", None):
+            QMessageBox.information(
+                self, tr("Language changed"),
+                tr("A backup is running, so BackupSys will not restart now.\n\n"
+                   "The new language is saved and will be used the next time "
+                   "you start BackupSys."),
+            )
+            return
+        args = [a for a in sys.argv[1:] if a != "--restarted"] + ["--restarted"]
         try:
             import subprocess
             if getattr(sys, "frozen", False):
-                subprocess.Popen([sys.executable] + sys.argv[1:])
+                subprocess.Popen([sys.executable] + args)
             else:
-                subprocess.Popen([sys.executable, os.path.abspath(__file__)] + sys.argv[1:])
+                subprocess.Popen([sys.executable, os.path.abspath(__file__)] + args)
         except Exception as e:
             logger.warning(f"Restart failed: {e}")
             QMessageBox.information(
@@ -19321,9 +19527,24 @@ class AdminPanel(QDialog):
                 tr("Please close and reopen BackupSys to apply the new language."),
             )
             return
-        from PyQt6.QtWidgets import QApplication as _QApp
-        _QApp.instance().quit()
-        os._exit(0)
+        # Backstop: if a non-daemon thread keeps the interpreter alive after
+        # the event loop ends, the new instance would wait for the lock forever.
+        _bt = threading.Timer(10.0, os._exit, args=(0,))
+        _bt.daemon = True
+        _bt.start()
+        try:
+            if win is not None:
+                _mgr = getattr(win, "_watcher_mgr", None)
+                if _mgr:
+                    _mgr.stop_all()
+                if BACKEND_AVAILABLE:
+                    config_manager.save_history(win._history_log)
+                _tray = getattr(win, "_tray", None)
+                if _tray is not None:
+                    _tray.hide()
+        except Exception as e:
+            logger.warning(f"Cleanup before restart failed: {e}")
+        QApplication.quit()
 
     def _export_config(self):
         """Export a redacted copy of config.json that the user can save anywhere."""
@@ -19453,21 +19674,12 @@ class AdminPanel(QDialog):
             "remote": self.rclone_remote.text().strip(),
             "path": self.rclone_path.text().strip() or "/backups",
         }
-        self.cfg["dest_webdav"] = {
-            "url":         self.webdav_url.text().strip(),
-            "username":    self.webdav_user.text().strip(),
-            "password":    self.webdav_pass.text(),
-            "remote_path": self.webdav_path.text().strip() or "/backups",
-            "webdav_root": self.webdav_root.text().strip(),
-            "verify_ssl":  self.webdav_ssl.isChecked(),
-        }
         # credential_store is imported inside the same try/except ImportError block
         # that sets BACKEND_AVAILABLE. Guard against NameError when running without
         # the full backend installed (e.g. UI-only stub / missing dependencies).
         if BACKEND_AVAILABLE:
             credential_store.set_sftp_password(self.cfg["dest_sftp"], self.sftp_pass.text())
             credential_store.set_ftp_password(self.cfg["dest_ftp"], self.ftp_pass.text())
-            credential_store.set_webdav_password(self.cfg["dest_webdav"], self.webdav_pass.text())
         idx = self.dest_type_combo.currentIndex()
         dest_map = {
             0: "local",   # Local / Mapped Drive
@@ -19476,8 +19688,7 @@ class AdminPanel(QDialog):
             3: "ftp",
             4: "https",
             5: "rclone",
-            6: "webdav",
-            7: "gdrive",
+            6: "gdrive",
         }
         self.cfg["dest_type"] = dest_map.get(idx, "local")
         self.cfg["auto_backup"] = self.auto_check.isChecked()
@@ -19492,6 +19703,7 @@ class AdminPanel(QDialog):
         self.cfg["idle_threshold_cpu"] = self.idle_spin.value()
         self.cfg["pause_on_metered"]   = self.metered_check.isChecked()
         self.cfg["pause_on_battery"]   = self.battery_check.isChecked()
+        self.cfg["schedule_catchup"]   = self.catchup_check.isChecked()
         self.cfg["verify_remote_uploads"] = self.verify_remote_cb.isChecked()
         self.cfg["verify_after"]          = self.verify_after_cb.isChecked()
         self.cfg["auto_retry"]         = self.retry_check.isChecked()
@@ -19513,34 +19725,46 @@ class AdminPanel(QDialog):
         dlg = PasswordDialog(self, mode="set")
         dlg.exec()
 
-    def _toggle_startup(self, state):
-        if state == Qt.CheckState.Checked:
-            self._set_startup(True)
-        else:
-            self._set_startup(False)
+    def _toggle_startup(self, checked=None):
+        enable = self.startup_check.isChecked()
+        self._set_startup(enable)
+        # Show the real result (e.g. task creation failed) instead of a stale tick.
+        actual = self._is_startup_enabled()
+        if actual != enable:
+            self.startup_check.blockSignals(True)
+            self.startup_check.setChecked(actual)
+            self.startup_check.blockSignals(False)
 
     def _set_startup(self, enable: bool):
         if not WINREG_AVAILABLE:
             QMessageBox.warning(self, tr("Startup"), tr("Run-at-startup is only supported on Windows."))
             return
         try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_KEY, 0, winreg.KEY_SET_VALUE)
             if enable:
-                exe = sys.executable
-                script = os.path.abspath(__file__)
-                winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, f'"{exe}" "{script}"')
+                if _install_startup_task():
+                    _delete_run_key_entry()   # drop the old, non-working entry
+                else:
+                    # Fallback: plain Run key (may be blocked by UAC at logon).
+                    exe, args, _wd = _startup_command()
+                    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_KEY, 0, winreg.KEY_SET_VALUE)
+                    winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, f'"{exe}" {args}'.strip())
+                    winreg.CloseKey(key)
+                    QMessageBox.warning(
+                        self, tr("Startup"),
+                        tr("Could not create the startup task (administrator rights are needed). "
+                           "A basic startup entry was added instead, but Windows may not launch the app "
+                           "automatically. Restart the app as administrator and tick this option again."))
             else:
-                try:
-                    winreg.DeleteValue(key, APP_NAME)
-                except FileNotFoundError:
-                    pass
-            winreg.CloseKey(key)
+                _remove_startup_task()
+                _delete_run_key_entry()
         except Exception as e:
             QMessageBox.warning(self, tr("Startup"), tr("Could not update startup: {p0}", p0=e))
 
     def _is_startup_enabled(self) -> bool:
         if not WINREG_AVAILABLE:
             return False
+        if _startup_task_exists():
+            return True
         try:
             key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_KEY, 0, winreg.KEY_READ)
             try:
@@ -19573,7 +19797,7 @@ class AdminPanel(QDialog):
         try:
             h, m = map(int, start.split(":"))
             start_edit.setTime(QTime(h, m))
-        except:
+        except Exception:
             start_edit.setTime(QTime(9, 0))
         self.bw_table.setCellWidget(row_count, 0, start_edit)
         
@@ -19582,7 +19806,7 @@ class AdminPanel(QDialog):
         try:
             h, m = map(int, end.split(":"))
             end_edit.setTime(QTime(h, m))
-        except:
+        except Exception:
             end_edit.setTime(QTime(17, 0))
         self.bw_table.setCellWidget(row_count, 1, end_edit)
         
@@ -19638,10 +19862,10 @@ class StorageChartWidget(QWidget):
             dest_path = Path(dest)
             if not dest_path.exists():
                 return
-            safe_name = "".join(c if c.isalnum() else "_" for c in self.watch.get("name", ""))
-            # List backup dirs
-            backup_dirs = [d for d in dest_path.iterdir() if d.is_dir() and safe_name in d.name]
-            backup_dirs.sort(key=lambda d: d.name, reverse=True)  # newest first
+            # Backup folders of THIS watch only, newest first.  (A substring match
+            # on the name also charted the folders of watches such as "my_docs"
+            # for the watch "docs".)
+            backup_dirs = backup_engine.watch_backup_dirs(dest_path, self.watch.get("name", ""))
             for bd in backup_dirs[:30]:
                 manifest_path = bd / "MANIFEST.json"
                 if manifest_path.exists():
@@ -19681,7 +19905,7 @@ class StorageChartWidget(QWidget):
             try:
                 date = datetime.fromisoformat(ts).strftime("%m/%d")
                 painter.drawText(int(i * bar_width), rect.height() - 5, date)
-            except:
+            except Exception:
                 pass
         # Y axis label
         painter.drawText(5, 10, tr("Size (MB, max {n})", n=f"{max_size:.0f}"))
@@ -19750,7 +19974,8 @@ class WatchCard(QFrame):
             badge = QLabel(tr("PAUSED"))
             badge.setStyleSheet("background:#f59e0b; color:#000; font-size:9px; font-weight:700;"
                                 "padding:2px 6px; border-radius:3px;")
-            name_row.addWidget(badge)
+            badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            name_row.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         if self.watch.get("sync_mode", False):
             sync_badge = QLabel(tr("SYNC"))
@@ -19759,7 +19984,10 @@ class WatchCard(QFrame):
                 "padding:2px 6px; border-radius:3px;"
             )
             sync_badge.setToolTip(tr("Sync mode: files are copied directly into the destination folder, no versioned subfolders."))
-            name_row.addWidget(sync_badge)
+            # FIX: fixed size + centred — during a backup the card grows and the
+            # badge used to stretch into a tall square next to the watch name.
+            sync_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            name_row.addWidget(sync_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         # Change count badge
         self.change_badge = QLabel("")
@@ -19768,7 +19996,8 @@ class WatchCard(QFrame):
             "padding:2px 7px; border-radius:8px;"
         )
         self.change_badge.setVisible(False)
-        name_row.addWidget(self.change_badge)
+        self.change_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        name_row.addWidget(self.change_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         # Expand/collapse toggle
         self.toggle_btn = QPushButton(tr("▾ Changes"))
@@ -20235,9 +20464,12 @@ class WatchCard(QFrame):
 
         # ── Speed / ETA helpers ─────────────────────────────────────────────────
         def _fmt_bytes(n: int) -> str:
-            if n >= 1_073_741_824: return f"{n / 1_073_741_824:.1f} GB"
-            if n >= 1_048_576:     return f"{n / 1_048_576:.1f} MB"
-            if n >= 1_024:         return f"{n / 1_024:.0f} KB"
+            # Thresholds are on the ROUNDED value so 1048575 B reads "1.0 MB",
+            # not "1024 KB" (and 1073741823 B "1.0 GB", not "1024.0 MB").
+            if round(n / 1_073_741_824, 1) >= 1024: return f"{n / 1_099_511_627_776:.1f} TB"
+            if round(n / 1_048_576, 1) >= 1024: return f"{n / 1_073_741_824:.1f} GB"
+            if round(n / 1_024) >= 1024:        return f"{n / 1_048_576:.1f} MB"
+            if n >= 1_024:                      return f"{n / 1_024:.0f} KB"
             return f"{n} B"
 
         speed_bps = 0.0
@@ -20256,7 +20488,10 @@ class WatchCard(QFrame):
             self.details_lbl.setText("")
             self.details_lbl.setVisible(False)
 
-            if total > 0 and current > 0 and elapsed > 2.0:
+            if fname == "\x00dest\x00":
+                # Source scan is done; the destination folder is being listed.
+                lbl = tr("Checking destination  {n} files", n=current)
+            elif total > 0 and current > 0 and elapsed > 2.0:
                 # Repeat backup — use previous snapshot count as estimated total
                 pct = min(int(current / total * 100), 99)
                 self.progress_bar.setRange(0, 100)
@@ -20496,6 +20731,13 @@ class WatchCard(QFrame):
         if not hasattr(self, "next_lbl"):
             return
 
+        # FIX: with the global "Enable auto backup" switch off nothing is scheduled —
+        # do not advertise a "Next: HH:MM" that will never happen.
+        if not cfg.get("auto_backup", False):
+            self.next_lbl.setText(tr("Auto backup is off"))
+            self.next_lbl.setVisible(True)
+            return
+
         # If watch opts out of auto-backup, show "Manual only"
         if self.watch.get("skip_auto_backup", False):
             self.next_lbl.setText(tr("Manual only"))
@@ -20545,7 +20787,10 @@ class WatchCard(QFrame):
 
             if next_time:
                 label_prefix = tr("Next (watch):") if w_sched else tr("Next:")
-                self.next_lbl.setText(f"{label_prefix} {next_time}")
+                # FIX: say WHICH day — right after a 16:21 run the label read
+                # "Next: 16:21", which looked stale; it now reads "tomorrow 16:21".
+                _day = _sched_day_label(now, min_diff)
+                self.next_lbl.setText(f"{label_prefix} {_day + ' ' if _day else ''}{next_time}")
                 self.next_lbl.setVisible(True)
                 return
 
@@ -20675,6 +20920,87 @@ class WatchCard(QFrame):
                 )
         except Exception:
             pass
+
+
+class ShutdownCountdownDialog(QDialog):
+    """Modal countdown shown before the "shut down when all backups finish" action.
+
+    exec() returns when the user clicks a button or the timer reaches zero.
+    Use was_cancelled() afterwards: False means shut down (timer expired or
+    "Shut Down Now"), True means the user aborted.
+    """
+
+    def __init__(self, parent=None, countdown: int = 60):
+        super().__init__(parent)
+        self._remaining = max(1, int(countdown))
+        self._cancelled = False
+        self.setWindowTitle(tr("Auto-Shutdown"))
+        self.setModal(True)
+        self.setMinimumWidth(380)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(14)
+
+        self._msg = QLabel()
+        self._msg.setWordWrap(True)
+        self._msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self._msg)
+
+        self._bar = QProgressBar()
+        self._bar.setRange(0, self._remaining)
+        self._bar.setTextVisible(False)
+        lay.addWidget(self._bar)
+
+        row = QHBoxLayout()
+        self._now_btn = QPushButton(tr("Shut Down Now"))
+        self._cancel_btn = QPushButton(tr("Cancel"))
+        self._cancel_btn.setDefault(True)
+        row.addStretch()
+        row.addWidget(self._now_btn)
+        row.addWidget(self._cancel_btn)
+        lay.addLayout(row)
+
+        self._now_btn.clicked.connect(self._shutdown_now)
+        self._cancel_btn.clicked.connect(self._cancel)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._tick)
+        self._refresh()
+        self._timer.start()
+
+    def was_cancelled(self) -> bool:
+        return self._cancelled
+
+    def _refresh(self):
+        self._msg.setText(
+            tr("All backups are complete.\nThe computer will shut down in {n} second(s).",
+               n=self._remaining)
+        )
+        self._bar.setValue(self._remaining)
+
+    def _tick(self):
+        self._remaining -= 1
+        if self._remaining <= 0:
+            self._timer.stop()
+            self.accept()
+            return
+        self._refresh()
+
+    def _shutdown_now(self):
+        self._timer.stop()
+        self.accept()
+
+    def _cancel(self):
+        self.reject()
+
+    def reject(self):
+        # Every non-confirming exit (Cancel button, Esc, window X — QDialog routes
+        # all of them through reject()) must abort the shutdown, never confirm it.
+        self._timer.stop()
+        self._cancelled = True
+        super().reject()
 
 
 class _WelcomeDialog(QDialog):
@@ -20830,6 +21156,8 @@ class MainWindow(QMainWindow):
                 pass
         self._change_counts: dict    = {}
         self._pending_entries: dict  = {}   # watch_id >[entries]
+        # watch_id -> token of the running backup's watcher.begin_backup() batch
+        self._backup_pending_tokens: dict = {}
         self._last_notif_time: dict  = {}   # watch_id >timestamp
         self._history_log: list      = []   # all change entries across all watches
         self._backup_history: list   = []   # backup run history records
@@ -21078,7 +21406,7 @@ class MainWindow(QMainWindow):
             script = (
                 "auditpol /set /subcategory:'File System' /success:enable /failure:enable; "
                 "auditpol /set /subcategory:'Handle Manipulation' /success:enable /failure:enable; "
-                "wevtutil sl Security /ms:524288000 /rt:false"
+                "if ((Get-WinEvent -ListLog Security).MaximumSizeInBytes -lt 524288000) { wevtutil sl Security /ms:524288000 /rt:false }"
             )
 
             # Attempt 1: run in the current process (works if already elevated).
@@ -21348,8 +21676,8 @@ class MainWindow(QMainWindow):
             tray = self.parent()
             if hasattr(tray, "tray") and tray.tray.isVisible():
                 tray.tray.showMessage(
-                    f"BackupSys {latest_tag} available",
-                    f"A new version is available. Visit:\n{html_url}",
+                    tr("BackupSys {p0} available", p0=latest_tag),
+                    tr("A new version is available. Visit:\n{p0}", p0=html_url),
                     QSystemTrayIcon.MessageIcon.Information, 8000,
                 )
                 return
@@ -21710,14 +22038,47 @@ class MainWindow(QMainWindow):
         auto = self.cfg.get("auto_backup", False)
         interval = self.cfg.get("interval_min", 30)
         if auto:
-            self.auto_lbl.setText(
-                tr("<span style='color:#22c55e; font-weight:700;'>\u25b6 Auto Backup ON</span>  \u00b7  Every <b>{p0} min</b>  \u00b7  Per-watch destinations", p0=interval)
-            )
+            # FIX: when a time-of-day schedule is configured the interval is not
+            # used, so the banner must not claim "Every N min".
+            _gtimes = []
+            for _e in (self.cfg.get("backup_schedule_times") or []):
+                _s = _e if isinstance(_e, str) else _e.get("time", "")
+                if _s:
+                    _gtimes.append(_s)
+            _own = any(w.get("schedule_times") for w in (self.cfg.get("watches") or []))
+            if _gtimes and not _own:
+                self.auto_lbl.setText(
+                    tr("<span style='color:#22c55e; font-weight:700;'>\u25b6 Auto Backup ON</span>  \u00b7  At <b>{p0}</b>  \u00b7  Per-watch destinations", p0=", ".join(sorted(set(_gtimes))))
+                )
+            elif _gtimes or _own:
+                self.auto_lbl.setText(
+                    tr("<span style='color:#22c55e; font-weight:700;'>\u25b6 Auto Backup ON</span>  \u00b7  Per-watch schedules  \u00b7  Per-watch destinations")
+                )
+            else:
+                self.auto_lbl.setText(
+                    tr("<span style='color:#22c55e; font-weight:700;'>\u25b6 Auto Backup ON</span>  \u00b7  Every <b>{p0} min</b>  \u00b7  Per-watch destinations", p0=interval)
+                )
         else:
-            self.auto_lbl.setText(
-                tr("<span style='color:#6b7280; font-weight:700;'>▶ Auto Backup OFF</span>"
-                "  ·  Manual backups only")
-            )
+            # FIX: schedule times configured but the master switch is off -> nothing runs.
+            _otimes = []
+            for _e in (self.cfg.get("backup_schedule_times") or []):
+                _s = _e if isinstance(_e, str) else _e.get("time", "")
+                if _s:
+                    _otimes.append(_s)
+            for _w in (self.cfg.get("watches") or []):
+                for _e in (_w.get("schedule_times") or []):
+                    _s = _e if isinstance(_e, str) else _e.get("time", "")
+                    if _s:
+                        _otimes.append(_s)
+            if _otimes:
+                self.auto_lbl.setText(
+                    tr("<span style='color:#f59e0b; font-weight:700;'>\u26a0 Auto Backup OFF</span>  \u00b7  Schedule <b>{p0}</b> is set but NOT active \u2014 tick \u201cEnable auto backup\u201d in Admin \u2192 General", p0=", ".join(sorted(set(_otimes))))
+                )
+            else:
+                self.auto_lbl.setText(
+                    tr("<span style='color:#6b7280; font-weight:700;'>▶ Auto Backup OFF</span>"
+                    "  ·  Manual backups only")
+                )
 
     def _refresh_watches(self):
         # Clear existing cards
@@ -21923,6 +22284,7 @@ class MainWindow(QMainWindow):
 
         import time as _t
         _now = _t.monotonic()
+        _sup_logger = logging.getLogger(__name__)
 
         if watch_id.endswith("__dest"):
             real_id = watch_id[:-len("__dest")]
@@ -21945,7 +22307,7 @@ class MainWindow(QMainWindow):
             if real_id in self._workers:
                 if not _is_backup_file_sup:
                     return False   # new file unrelated to the running backup — let it through
-                _sup_logger.info(
+                _sup_logger.debug(
                     f"[_dest_event_suppressed] DEST-BACKUP-ACTIVE suppressed: "
                     f"watch_id={watch_id!r} event_type={event_type!r} path={path!r} — "
                     f"backup running for {real_id!r}, file is a backup artifact."
@@ -21955,7 +22317,7 @@ class MainWindow(QMainWindow):
             if finish is not None and (_now - finish) < self._POST_BACKUP_SUPPRESS_SECS:
                 if not _is_backup_file_sup:
                     return False   # new file unrelated to the last backup — let it through
-                _sup_logger.info(
+                _sup_logger.debug(
                     f"[_dest_event_suppressed] DEST-POST-BACKUP suppressed: "
                     f"watch_id={watch_id!r} event_type={event_type!r} path={path!r} — "
                     f"backup finished {_now - finish:.1f}s ago "
@@ -21969,7 +22331,7 @@ class MainWindow(QMainWindow):
             if event_type not in ("deleted", "renamed"):
                 _dest_start = self._watcher_start_times.get(watch_id)
                 if _dest_start is not None and (_now - _dest_start) < self._WATCHER_START_SUPPRESS_SECS:
-                    _sup_logger.info(
+                    _sup_logger.debug(
                         f"[_dest_event_suppressed] DEST-STARTUP-GRACE suppressed: "
                         f"watch_id={watch_id!r} event_type={event_type!r} path={path!r} — "
                         f"dest watcher started {_now - _dest_start:.1f}s ago "
@@ -22037,7 +22399,7 @@ class MainWindow(QMainWindow):
         _sup_logger = _sup_log.getLogger(__name__)
         if event_type == "modified":
             if watch_id in self._workers:
-                _sup_logger.info(
+                _sup_logger.debug(
                     f"[_dest_event_suppressed] SOURCE-BACKUP-ACTIVE suppressed: "
                     f"watch_id={watch_id!r} event_type={event_type!r} path={path!r} — "
                     f"backup is currently running for this watch. "
@@ -22046,7 +22408,7 @@ class MainWindow(QMainWindow):
                 return True
             finish = self._post_backup_finish.get(watch_id)
             if finish is not None and (_now - finish) < self._POST_BACKUP_SUPPRESS_SECS:
-                _sup_logger.info(
+                _sup_logger.debug(
                     f"[_dest_event_suppressed] SOURCE-POST-BACKUP suppressed: "
                     f"watch_id={watch_id!r} event_type={event_type!r} path={path!r} — "
                     f"backup finished {_now - finish:.1f}s ago "
@@ -22070,7 +22432,7 @@ class MainWindow(QMainWindow):
         if event_type not in ("deleted", "renamed", "added"):
             start_ts = self._watcher_start_times.get(watch_id)
             if start_ts is not None and (_now - start_ts) < self._WATCHER_START_SUPPRESS_SECS:
-                _sup_logger.info(
+                _sup_logger.debug(
                     f"[_dest_event_suppressed] SOURCE-STARTUP-GRACE suppressed: "
                     f"watch_id={watch_id!r} event_type={event_type!r} path={path!r} — "
                     f"watcher started {_now - start_ts:.1f}s ago "
@@ -22295,7 +22657,9 @@ class MainWindow(QMainWindow):
                             _seen_acl_paths.add(_spk)
                             script_lines.append(_ps_sacl_block(sp))
                         parent = _os_batch.path.dirname(sp)
-                        if parent and parent.lower() != sp.lower():
+                        # FIX: skip drive roots (see _apply_sacl_local) — a recursive
+                        # audit rule on 'D:\\' audits the whole drive.
+                        if parent and parent.lower() != sp.lower() and not _is_drive_root(parent):
                             _pk = parent.strip().lower()
                             if _pk not in _seen_acl_paths:
                                 _seen_acl_paths.add(_pk)
@@ -22318,7 +22682,7 @@ class MainWindow(QMainWindow):
                         "Write-Output ('AUDITPOL_SET_RC=' + $LASTEXITCODE);"
                     )
                     script_lines.append(
-                        "wevtutil sl Security /ms:524288000 /rt:false; "
+                        "$global:LASTEXITCODE = 0; if ((Get-WinEvent -ListLog Security).MaximumSizeInBytes -lt 524288000) { wevtutil sl Security /ms:524288000 /rt:false }; "
                         "Write-Output ('WEVTUTIL_RC=' + $LASTEXITCODE);"
                     )
                     # Open the firewall so a coworker's PC watching one of THIS
@@ -22623,12 +22987,12 @@ class MainWindow(QMainWindow):
             else:
                 # Source early-stamp (lazily initialised for back-compat)
                 import threading as _ofc_threading
-                if not hasattr(self, "_source_added_early"):
+                if "_source_added_early" not in self.__dict__:
                     self._source_added_early = {}
                     self._source_added_lock  = _ofc_threading.Lock()
                 with self._source_added_lock:
                     self._source_added_early[_ofc_key] = _ofc_now
-                _dbg.info(
+                _dbg.debug(
                     f"[desktop._on_file_change] PRE-STAMP source added: "
                     f"path={entry.get('path')!r} mono={_ofc_now:.3f} "
                     f"watch_id={watch_id!r} — early-stamp set before attribution"
@@ -22678,7 +23042,7 @@ class MainWindow(QMainWindow):
                 )
             else:
                 import threading as _rce_threading
-                if not hasattr(self, "_recent_rename_paths"):
+                if "_recent_rename_paths" not in self.__dict__:
                     self._recent_rename_paths = {}
                 _rce_wid  = watch_id.partition("__")[0]
                 _rce_dest = (entry.get("dest") or "").lower()
@@ -22794,7 +23158,7 @@ class MainWindow(QMainWindow):
                     import threading as _coalesce_th, time as _coalesce_t
                     _coalesce_now = _coalesce_t.monotonic()
                     _coalesce_key = (watch_id, _dest_fin.lower())
-                    if not hasattr(self, "_source_added_early"):
+                    if "_source_added_early" not in self.__dict__:
                         self._source_added_early = {}
                         self._source_added_lock  = _coalesce_th.Lock()
                     with self._source_added_lock:
@@ -22932,7 +23296,7 @@ class MainWindow(QMainWindow):
                         k: v for k, v in self._dest_added_early.items()
                         if v > _cutoff_e
                     }
-            _dbg.info(
+            _dbg.debug(
                 f"[desktop._on_file_change] EARLY-STAMP added (inner refresh): "
                 f"path={entry.get('path')!r} at mono={_now_mono:.3f} "
                 f"watch_id={watch_id!r} — stamp already set pre-attribution; refreshed here"
@@ -22973,7 +23337,7 @@ class MainWindow(QMainWindow):
                 _fp_seed_tuple = (_fp_seed_stat.st_size, _fp_seed_mtime, _fp_seed_hash)
                 with self._dest_content_fp_lock:
                     self._dest_content_fp[_early_key] = _fp_seed_tuple
-                _dbg.info(
+                _dbg.debug(
                     f"[desktop._on_file_change] FINGERPRINT-SEED on added: "
                     f"path={_fp_seed_path!r} watch_id={watch_id!r} "
                     f"fp=(size={_fp_seed_stat.st_size}, "
@@ -23022,7 +23386,7 @@ class MainWindow(QMainWindow):
                     _probe_ip   = _probe_editor.get("ip", "")
                     _probe_mach = _probe_editor.get("machine", "").lower()
                     _probe_user = _probe_editor.get("user", "")
-                    _sp.info(
+                    _sp.debug(
                         f"[desktop._on_file_change] SUPPRESSOR_PROBE result: "
                         f"user={_probe_user!r} machine={_probe_mach!r} ip={_probe_ip!r} "
                         f"own_ip={_own_ip_sp!r} own_host={_own_host_sp!r} "
@@ -23476,7 +23840,7 @@ class MainWindow(QMainWindow):
                 _suppress_time.sleep(_RETRY_INTERVAL)
                 _retry_elapsed += _RETRY_INTERVAL
 
-            _dbg.info(
+            _dbg.debug(
                 f"[desktop._on_file_change] MODIFIED-SUPPRESS-CHECK: "
                 f"watch_id={watch_id!r} path={entry.get('path')!r} "
                 f"early_stamp_key={_early_stamp_key!r} "
@@ -23553,7 +23917,7 @@ class MainWindow(QMainWindow):
                     )
                     return
             else:
-                _dbg.info(
+                _dbg.debug(
                     f"[desktop._on_file_change] MODIFIED not suppressed by time-window: "
                     f"no recent 'added' stamp found within {_SPURIOUS_MOD_WINDOW}s "
                     f"(retried {_retry_elapsed:.3f}s) — falling through to fingerprint check. "
@@ -23648,7 +24012,7 @@ class MainWindow(QMainWindow):
                                     _fp_fh2.read(_FP_HASH_BYTES2)
                                 ).hexdigest()
                         except Exception as _fp_hash_err2:
-                            _dbg.info(
+                            _dbg.debug(
                                 f"[desktop._on_file_change] FINGERPRINT-CHECK: "
                                 f"size+mtime matched but SHA-256 read failed "
                                 f"({_fp_hash_err2!r}) for path={_fp_path_raw!r} — "
@@ -23687,7 +24051,7 @@ class MainWindow(QMainWindow):
                                     self._dest_content_fp[_fp_key] = (
                                         _fp_current[0], _fp_current[1], _fp_current_hash
                                     )
-                                _dbg.info(
+                                _dbg.debug(
                                     f"[desktop._on_file_change] FINGERPRINT-CHECK: "
                                     f"size+mtime matched, prev entry had no hash — exact "
                                     f"size+mtime match means unchanged; suppressing phantom "
@@ -23698,7 +24062,7 @@ class MainWindow(QMainWindow):
                             else:
                                 # Hash differs despite same size+mtime → genuine edit
                                 # (file system mtime granularity masked the change).
-                                _dbg.info(
+                                _dbg.debug(
                                     f"[desktop._on_file_change] FINGERPRINT-CHECK: "
                                     f"size+mtime matched BUT sha256_64k differs — "
                                     f"genuine content change detected via hash fallback. "
@@ -23735,7 +24099,7 @@ class MainWindow(QMainWindow):
                                 f"touch), not an actual content change"
                             )
 
-                    _dbg.info(
+                    _dbg.debug(
                         f"[desktop._on_file_change] FINGERPRINT-CHECK: "
                         f"path={_fp_path_raw!r} watch_id={watch_id!r} "
                         f"prev_fp={_fp_prev!r} "
@@ -23823,7 +24187,7 @@ class MainWindow(QMainWindow):
             # row.  If so, suppress immediately — the 'modified' is the delete's
             # side-effect, not a real edit.
             with self._pending_mod_lock:
-                _recent_del_ts = getattr(self, "_recent_dest_deletes", {}).get(_pdm_key)
+                _recent_del_ts = self.__dict__.get("_recent_dest_deletes", {}).get(_pdm_key)
             if _recent_del_ts is not None and (_pdm_time.time() - _recent_del_ts) <= _PRE_DEL_MOD_WINDOW:
                 _dbg.info(
                     f"[desktop._on_file_change] PRE-DELETE-MOD suppressed (delete "
@@ -23877,7 +24241,7 @@ class MainWindow(QMainWindow):
                 # suppress itself.  The forward-only Event.wait below misses that
                 # ordering, which leaked a spurious 'modified' row for deleted
                 # folders/files.
-                if not hasattr(self, "_recent_dest_deletes"):
+                if "_recent_dest_deletes" not in self.__dict__:
                     self._recent_dest_deletes = {}
                 _now_del = _pdm_del_time.time()
                 self._recent_dest_deletes[_pdm_key] = _now_del
@@ -23911,10 +24275,10 @@ class MainWindow(QMainWindow):
         _DEDUP_WINDOW = 120 if _etype in ("deleted", "renamed") else 25
         # Atomic check-and-claim: prevents two concurrent threads from both
         # passing "key not found" before either writes the key.
-        if not hasattr(self, '_dest_event_seen_lock'):
+        if "_dest_event_seen_lock" not in self.__dict__:
             import threading as _dee_init
             self._dest_event_seen_lock = _dee_init.Lock()
-        if not hasattr(self, '_dest_event_seen_fp'):
+        if '_dest_event_seen_fp' not in self.__dict__:
             self._dest_event_seen_fp = {}
         # Compute the fingerprint THIS detector sees BEFORE taking the lock, so a
         # network os.stat / 64KB read never blocks the dedup lock.  Only needed for
@@ -24427,7 +24791,7 @@ class MainWindow(QMainWindow):
         _rc_etype = entry.get("type", "")
         _rc_path  = entry.get("path", "").lower()
         _rc_wid   = watch_id.partition("__")[0]
-        if not hasattr(self, "_recent_rename_paths"):
+        if "_recent_rename_paths" not in self.__dict__:
             self._recent_rename_paths = {}
         _RENAME_CORR_WINDOW = 30  # seconds
         if _rc_etype == "renamed":
@@ -24498,7 +24862,7 @@ class MainWindow(QMainWindow):
             # proceed past the dedup check and append duplicate history rows.
             # The lock is held only for the tiny check+set; attribution and
             # history-append run outside it.
-            if not hasattr(self, '_source_event_seen_lock'):
+            if "_source_event_seen_lock" not in self.__dict__:
                 import threading as _see_init
                 self._source_event_seen_lock = _see_init.Lock()
             # ── Last-accepted fingerprint map (source side) ──────────────────
@@ -24511,7 +24875,7 @@ class MainWindow(QMainWindow):
             # genuine second edits (e.g. a coworker saving seconds after the
             # local user).  _source_accepted_fp is written only when we accept an
             # event, so it is never clobbered mid-pass.
-            if not hasattr(self, '_source_accepted_fp'):
+            if "_source_accepted_fp" not in self.__dict__:
                 self._source_accepted_fp = {}
             # Compute the current fingerprint ONCE, outside the lock (no file I/O
             # while holding _source_event_seen_lock).
@@ -24705,7 +25069,7 @@ class MainWindow(QMainWindow):
             # show up correctly (unc_poll snapshot-diff is never suppressed and
             # will catch real size changes regardless of this window).
             # Lazily create source early-stamp structures if not present
-            if not hasattr(self, "_source_added_early"):
+            if "_source_added_early" not in self.__dict__:
                 self._source_added_early = {}
                 self._source_added_lock  = _src_threading.Lock()
             # ── Add-baseline fingerprint (race-immune) ───────────────────────
@@ -24723,7 +25087,7 @@ class MainWindow(QMainWindow):
             # from history entirely.  _source_added_fp is written ONLY by 'added'
             # events and by the single surviving accepted edit, so no in-flight
             # sibling can poison it.
-            if not hasattr(self, "_source_added_fp"):
+            if "_source_added_fp" not in self.__dict__:
                 self._source_added_fp = {}
                 self._source_added_fp_lock = _src_threading.Lock()
             if _src_etype == "added":
@@ -24788,8 +25152,8 @@ class MainWindow(QMainWindow):
                 _src_early_at = None
                 _src_seen_at  = None
                 while True:
-                    with self._source_added_lock if hasattr(self, "_source_added_lock") else _src_threading.Lock():
-                        _src_early_at = self._source_added_early.get(_src_early_key) if hasattr(self, "_source_added_early") else None
+                    with self._source_added_lock if "_source_added_lock" in self.__dict__ else _src_threading.Lock():
+                        _src_early_at = self._source_added_early.get(_src_early_key) if "_source_added_early" in self.__dict__ else None
                     _src_seen_at = self._source_event_seen.get(_src_seen_key)
                     if _src_early_at is not None or _src_seen_at is not None:
                         break
@@ -24993,7 +25357,7 @@ class MainWindow(QMainWindow):
                 if _src_det_src == "unc_notify" and _src_added_at is None:
                     import threading as _srn_th
                     _SRC_NOTIFY_REOPEN_WINDOW = 60  # seconds — covers 30s reopen backoff
-                    if not hasattr(self, "_source_notify_mod_seen"):
+                    if "_source_notify_mod_seen" not in self.__dict__:
                         self._source_notify_mod_seen = {}
                         self._source_notify_mod_lock = _srn_th.Lock()
                     _srn_key = (_src_wid_norm, _src_path)
@@ -25712,7 +26076,7 @@ class MainWindow(QMainWindow):
             # that raced its rename is dropped up-front instead of leaking a phantom
             # row that the retroactive purge must chase into an open History view.
             _rcc_etype = entry.get("type", "")
-            if _rcc_etype in ("deleted", "added", "modified") and hasattr(self, "_recent_rename_paths"):
+            if _rcc_etype in ("deleted", "added", "modified") and "_recent_rename_paths" in self.__dict__:
                 import time as _rcc_time
                 _rcc_wid  = watch_id.partition("__")[0]
                 _rcc_path = (entry.get("path", "") or "").lower()
@@ -26344,7 +26708,7 @@ class MainWindow(QMainWindow):
             else:
                 who = ""
             self._tray.showMessage(
-                f"Change detected  · {name}",
+                tr("Change detected  · {p0}", p0=name),
                 f"{icon}  {etype.capitalize()}: {path}{who}",
                 QSystemTrayIcon.MessageIcon.Information, 3000
             )
@@ -26391,6 +26755,44 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def _sched_fire_path(self):
+        try:
+            return config_manager._DATA_DIR / "sched_fired.json"
+        except Exception:
+            return None
+
+    def _load_sched_fire_markers(self) -> dict:
+        """Load today's already-fired (watch, time) schedule slots from disk."""
+        markers: dict = {}
+        try:
+            import json as _j
+            p = self._sched_fire_path()
+            if p is not None and p.is_file():
+                data = _j.loads(p.read_text(encoding="utf-8"))
+                today = datetime.now().date().isoformat()
+                if data.get("day") == today:
+                    for key in data.get("fired", []):
+                        wid, _, t = str(key).rpartition("|")
+                        markers[(wid or None, t)] = True
+                    self._last_sched_day = today
+        except Exception as e:
+            logger.debug(f"[sched] could not load fire markers: {e!r}")
+        return markers
+
+    def _save_sched_fire_markers(self):
+        try:
+            import json as _j
+            p = self._sched_fire_path()
+            if p is None:
+                return
+            fired = [f"{w or ''}|{t}" for (w, t) in self._last_sched_fire]
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(_j.dumps({"day": datetime.now().date().isoformat(),
+                                     "fired": fired}), encoding="utf-8")
+            tmp.replace(p)
+        except Exception as e:
+            logger.debug(f"[sched] could not save fire markers: {e!r}")
+
     def _auto_backup_tick(self):
         if not BACKEND_AVAILABLE:
             return
@@ -26414,11 +26816,23 @@ class MainWindow(QMainWindow):
         if self._watcher_mgr:
             for w in cfg.get("watches", []):
                 if w.get("active", True) and not w.get("paused", False):
+                    _hc_excl = list(w.get("exclude_patterns", []))
+                    _hc_dest = self._watch_dest(w)
+                    if _hc_dest:
+                        # keep the auto-exclusion of a destination nested in the source
+                        import os as _hc_os
+                        _dn = _hc_os.path.normcase(_hc_os.path.normpath(_hc_dest))
+                        _sn = _hc_os.path.normcase(_hc_os.path.normpath(w["path"]))
+                        if _dn.startswith(_sn + _hc_os.sep):
+                            _top = _hc_os.path.relpath(_dn, _sn).split(_hc_os.sep)[0]
+                            if _top and _top not in _hc_excl:
+                                _hc_excl.append(_top)
                     self._watcher_mgr.check_and_restart_dead(
                         w["id"], w["path"],
                         on_change=self._on_file_change,
-                        exclude_patterns=w.get("exclude_patterns", []),
+                        exclude_patterns=_hc_excl,
                         interval_min=w.get("interval_min", 0) or cfg.get("interval_min", 30),
+                        smb_audit_cfg=w.get("smb_audit_cfg", {}),
                     )
 
         if not cfg.get("auto_backup", False):
@@ -26441,11 +26855,45 @@ class MainWindow(QMainWindow):
         now_secs_day          = now.hour * 3600 + now.minute * 60 + now.second
 
         if not hasattr(self, "_last_sched_fire"):
-            self._last_sched_fire = {}
+            # Persisted across restarts so a slot that already ran before a
+            # shutdown/reboot is NOT re-fired when the app starts again inside
+            # the catch-up window.
+            self._last_sched_fire = self._load_sched_fire_markers()
 
-        def _sched_due_for(times: list) -> bool:
-            """Return True if any entry in times matches the current HH:MM (±5 s) and today's weekday."""
-            today_bit = 1 << now.weekday()   # Mon=0 → bit 1, Sun=6 → bit 64
+        # FIX (scheduling) — three bugs in the old _sched_due_for():
+        #  1. It CONSUMED the trigger inside the check.  The early-exit pre-check
+        #     below consumed it first, so the per-watch loop then saw it as "already
+        #     fired" and NO watch ever started for a global "Run at times" schedule.
+        #  2. With several watches on the same time only the first one fired.
+        #  3. It only matched within +/-5 s of the scheduled second, so a tick delayed
+        #     by a busy/blocked UI thread (e.g. a slow SMB share) silently lost the
+        #     whole day's backup.
+        # Now matching has no side effects, a time is due from the scheduled minute
+        # for up to _SCHED_CATCHUP_SEC afterwards, and each (watch, day, time) fires
+        # at most once.
+        _SCHED_CATCHUP_SEC = 300
+        _catchup_all_day = bool(cfg.get("schedule_catchup", True))
+        _today_iso = now.date().isoformat()
+        if getattr(self, "_last_sched_day", None) != _today_iso:
+            self._last_sched_fire.clear()
+            self._last_sched_day = _today_iso
+            self._save_sched_fire_markers()
+
+        def _sched_match(times: list, wid=None, last_backup=None, has_baseline=True):
+            """Return the schedule string due now for *wid* (or None). No side effects.
+
+            *last_backup* (ISO string of the watch's last completed backup): a slot
+            is treated as already done if a backup finished at/after that slot's
+            time today (covers restart-after-shutdown even if the marker file is
+            missing).
+            """
+            today_bit = 1 << now.weekday()   # Mon=0 -> bit 1, Sun=6 -> bit 64
+            _lb_dt = None
+            if last_backup:
+                try:
+                    _lb_dt = datetime.fromisoformat(last_backup)
+                except Exception:
+                    _lb_dt = None
             for entry in times:
                 if isinstance(entry, str):
                     sched_str = entry
@@ -26458,15 +26906,23 @@ class MainWindow(QMainWindow):
                 try:
                     sh, sm    = int(sched_str[:2]), int(sched_str[3:5])
                     sched_sec = sh * 3600 + sm * 60
-                    if abs(now_secs_day - sched_sec) <= 5:
-                        fire_key = sched_str + "@" + now_hhmm
-                        if self._last_sched_fire.get(fire_key) != now_hhmm:
-                            self._last_sched_fire[fire_key] = now_hhmm
-                            logger.info(f"Scheduled backup triggered at {sched_str}")
-                            return True
                 except Exception:
                     continue
-            return False
+                late = now_secs_day - sched_sec
+                # Normal window: up to 5 min late.  With catch-up enabled, a slot
+                # missed earlier TODAY (PC was off / app closed) is also due, but
+                # only for a watch that already has a baseline backup, so a
+                # brand-new watch never fires for a time before it existed.
+                _max_late = _SCHED_CATCHUP_SEC
+                if _catchup_all_day and has_baseline:
+                    _max_late = 24 * 3600
+                if 0 <= late <= _max_late and (wid, sched_str) not in self._last_sched_fire:
+                    if _lb_dt is not None:
+                        _slot_dt = now.replace(hour=sh, minute=sm, second=0, microsecond=0)
+                        if _lb_dt >= _slot_dt:
+                            continue   # already backed up at/after this slot
+                    return sched_str
+            return None
 
         # ── Global-only pre-check: if a global schedule is set and NO watch has
         # its own schedule_times, bail out early when no global time is due.
@@ -26476,7 +26932,7 @@ class MainWindow(QMainWindow):
             w for w in cfg.get("watches", []) if w.get("schedule_times")
         ]
         if global_schedule_times and not watches_with_own_schedule:
-            if not _sched_due_for(global_schedule_times):
+            if _sched_match(global_schedule_times) is None:
                 return  # nothing to do yet
 
         for w in cfg.get("watches", []):
@@ -26538,8 +26994,8 @@ class MainWindow(QMainWindow):
                         )
                         if not self._skipped_notified.get(wid, {}).get('window', False):
                             self.tray_icon.showMessage(
-                                "BackupSys — Backup Skipped",
-                                f"Scheduled backup skipped — outside the allowed backup window ({_bounds_str}).",
+                                tr("BackupSys — Backup Skipped"),
+                                tr("Scheduled backup skipped — outside the allowed backup window ({p0}).", p0=_bounds_str),
                                 QSystemTrayIcon.MessageIcon.Information, 4000,
                             )
                             if wid not in self._skipped_notified:
@@ -26589,8 +27045,8 @@ class MainWindow(QMainWindow):
                         )
                         if not self._skipped_notified.get(wid, {}).get('battery', False):
                             self.tray_icon.showMessage(
-                                "BackupSys — Backup Skipped",
-                                "Scheduled backup deferred — laptop is running on battery.",
+                                tr("BackupSys — Backup Skipped"),
+                                tr("Scheduled backup deferred — laptop is running on battery."),
                                 QSystemTrayIcon.MessageIcon.Information, 4000,
                             )
                             if wid not in self._skipped_notified:
@@ -26607,7 +27063,12 @@ class MainWindow(QMainWindow):
 
             if effective_schedule:
                 # Scheduled mode for this watch — only fire at the named times
-                if _sched_due_for(effective_schedule):
+                _has_base = bool(w.get("last_backup")) or int(w.get("backup_count", 0) or 0) > 0
+                _due = _sched_match(effective_schedule, wid, w.get("last_backup"), _has_base)
+                if _due:
+                    self._last_sched_fire[(wid, _due)] = True
+                    self._save_sched_fire_markers()
+                    logger.info(f"Scheduled backup triggered at {_due} for {w.get('name', wid)}")
                     self._backup_single(w, triggered_by="scheduled")
                 # else: not yet time for this watch — skip without falling through to interval
                 continue
@@ -26690,7 +27151,7 @@ class MainWindow(QMainWindow):
         _max_bytes = watch.get("max_backup_bytes", 0)
         if _max_bytes and _max_bytes > 0 and BACKEND_AVAILABLE:
             _dest_type_for_quota = self.cfg.get("dest_type", "local")
-            _non_local_dests = {"sftp", "ftp", "ftps", "webdav", "rclone", "cloud", "https", "gdrive"}
+            _non_local_dests = {"sftp", "ftp", "ftps", "rclone", "cloud", "https", "gdrive"}
             if _dest_type_for_quota in _non_local_dests:
                 # Storage quota cannot be enforced for remote destinations because
                 # get_watch_disk_usage scans the local backup_dir path which does
@@ -26721,8 +27182,8 @@ class MainWindow(QMainWindow):
                         if hasattr(self, "_tray"):
                             self._tray.showMessage(
                                 APP_NAME,
-                                f"⚠ Quota exceeded for {watch.get('name',wid)}: "
-                                f"{_used_h} / {_limit_h}",
+                                tr("⚠ Quota exceeded for {p0}: {p1} / {p2}",
+                                   p0=watch.get('name', wid), p1=_used_h, p2=_limit_h),
                                 QSystemTrayIcon.MessageIcon.Warning, 6000,
                             )
                         return
@@ -26735,11 +27196,52 @@ class MainWindow(QMainWindow):
         # any files the watcher missed (added from another machine, SMB cache
         # miss, etc.) are correctly detected as missing from the destination.
         _changed_paths = None
-        if self._watcher_mgr and triggered_by == "auto":
+        # Hand the pending rows to this backup (for EVERY trigger, so the commit
+        # at the end knows exactly which rows it covered).  Changes that arrive
+        # while the backup runs are not in this batch and stay pending, instead
+        # of being wiped when the backup finishes.  Taking the rows and deciding
+        # the changed-files list is one atomic step: a change landing in between
+        # used to be dropped from the list yet cleared as "covered".
+        self._backup_pending_tokens.pop(wid, None)
+        if self._watcher_mgr:
             try:
-                _pending = self._watcher_mgr.get_pending(wid)
+                _token, _pending, _overflowed = self._watcher_mgr.begin_backup(wid)
+                self._backup_pending_tokens[wid] = _token
+                if triggered_by != "auto":
+                    _pending = None
+                # A full pending queue had rows dropped: it is not the exact set
+                # of changed files, so a changed-files-only scan would silently
+                # skip the dropped ones.  Do a complete scan instead.
+                if _pending and _overflowed:
+                    logger.info(
+                        f"[backup] watcher queue overflowed for watch {wid!r} — "
+                        f"using a full scan instead of the changed-files fast path")
+                    _pending = None
+                # Safety net: the fast path trusts the pending queue, so a change
+                # the observer never reported would be skipped for good.  Scan
+                # everything when the last successful full scan is too old (or
+                # none happened since the app / this watch started).
+                from watcher import full_scan_interval_seconds as _fsi
+                if _pending and self._watcher_mgr.full_scan_due(
+                        wid, _fsi(self.cfg)):
+                    logger.info(
+                        f"[backup] periodic full scan due for watch {wid!r} — "
+                        f"using a full scan instead of the changed-files fast path")
+                    _pending = None
                 if _pending:
-                    _changed_paths = [e.get("path", "") for e in _pending if e.get("path")]
+                    _changed_paths = []
+                    for e in _pending:
+                        if e.get("path"):
+                            _changed_paths.append(e["path"])
+                        # a rename's NEW name must be re-stat'ed too, or it is
+                        # never added to the snapshot / backed up
+                        if e.get("dest"):
+                            _changed_paths.append(e["dest"])
+                    _changed_paths = _changed_paths or None
+                # Counted as a verified full scan once this backup succeeds
+                # (WatcherManager.commit_backup).
+                self._watcher_mgr.note_scan_mode(
+                    wid, _token, full=_changed_paths is None)
             except Exception:
                 pass
 
@@ -26770,7 +27272,16 @@ class MainWindow(QMainWindow):
         # ── Background size estimate (non-blocking, manual triggers only) ───
         # Shows "Estimated: X files / Y MB" in the log before the backup starts.
         # Skipped for scheduled/watcher triggers to avoid double scanning.
-        if triggered_by == "manual" and BACKEND_AVAILABLE:
+        #
+        # NOT for network (UNC) sources: the estimate is a second full walk of the
+        # share, running at the same time as the backup's own scan and copy.  On a
+        # 90k-file share over a 100 Mbps link that doubled the SMB traffic for the
+        # whole run (and, with no cancel hook, kept going after Cancel).  The
+        # backup itself reports the file count, so nothing is lost.
+        _src_is_network = str(watch.get("path", "")).replace("/", "\\").startswith("\\\\")
+        if triggered_by == "manual" and BACKEND_AVAILABLE and not _src_is_network:
+            _est_cancel = worker._stop_event
+
             def _run_estimate():
                 try:
                     snapshot = (config_manager.load_snapshot(self.cfg, wid) or {}).get("files")
@@ -26779,6 +27290,7 @@ class MainWindow(QMainWindow):
                         exclude_patterns  = watch.get("exclude_patterns", []),
                         previous_snapshot = snapshot,
                         max_file_size_mb  = watch.get("max_file_size_mb", 0),
+                        cancel_event      = _est_cancel,
                     )
                     if est.get("error"):
                         return
@@ -26915,6 +27427,30 @@ class MainWindow(QMainWindow):
         elif status.startswith("\x00uptodate\x00"):
             card.set_progress(0, 0, status, 0.0, False, 0, 0)
 
+    def _patch_watch_on_disk(self, wid: str, updates: dict, drop=()) -> None:
+        """Update ONE watch's fields via a FRESH read-modify-write of config.json.
+
+        FIX: _on_backup_done used to call config_manager.save(self.cfg) — i.e. write the
+        whole in-memory config back.  If that copy predated a sibling watch's worker
+        saving its own last_backup/backup_count (a queued watch finishes on the worker
+        thread while the previous watch's handler is still running, or _load_config()
+        failed and self.cfg stayed stale), the stale copy silently overwrote those stats
+        — the card then showed "Never backed up · 0 backup(s)" with a green check even
+        though the backup had run.  Only the named fields are written now.
+        """
+        disk = config_manager.load()
+        for w in disk.get("watches", []):
+            if w.get("id") == wid:
+                w.update(updates)
+                for k in drop:
+                    w.pop(k, None)
+        config_manager.save(disk)
+        for w in self.cfg.get("watches", []):          # mirror into the live copy
+            if w.get("id") == wid:
+                w.update(updates)
+                for k in drop:
+                    w.pop(k, None)
+
     def _on_backup_done(self, wid: str, result: dict):
         # _post_backup_finish[wid] was already set on the worker thread by
         # on_complete_cb before finished.emit() — this ensures the suppressor
@@ -26944,9 +27480,11 @@ class MainWindow(QMainWindow):
             if group:
                 next_watch = group.pop(0)
                 remaining  = len(group)
+                _nm = next_watch.get('name', next_watch['id'])
                 self._append_log(
-                    f"▶ Starting '{next_watch.get('name', next_watch['id'])}'"
-                    + (f" — {remaining} more in this group" if remaining else " — last in group")
+                    tr("▶ Starting '{p0}' — {p1} more in this group", p0=_nm, p1=remaining)
+                    if remaining else
+                    tr("▶ Starting '{p0}' — last in group", p0=_nm)
                 )
                 self._backup_single(next_watch, triggered_by="manual")
 
@@ -26961,9 +27499,12 @@ class MainWindow(QMainWindow):
             for _pos, (_pw, _pt) in enumerate(self._backup_pending, start=1):
                 if _pw["id"] in self._cards:
                     self._cards[_pw["id"]].set_queued(True, position=_pos)
+            _nm = next_watch.get('name', next_watch['id'])
             self._append_log(
-                f"▶ Starting queued '{next_watch.get('name', next_watch['id'])}'"
-                + (f" — {len(self._backup_pending)} more waiting" if self._backup_pending else "")
+                tr("▶ Starting queued '{p0}' — {p1} more waiting",
+                   p0=_nm, p1=len(self._backup_pending))
+                if self._backup_pending else
+                tr("▶ Starting queued '{p0}'", p0=_nm)
             )
             self._backup_single(next_watch, triggered_by=next_trigger, _from_queue=True)
 
@@ -27020,12 +27561,19 @@ class MainWindow(QMainWindow):
                 error_msg=result.get("error", "") or "",
             )
 
-        # Reset change count for this watch
+        # Reset change count for this watch.  Success or not, this backup's
+        # batch is settled here; a FAILED backup's rows simply stay pending and
+        # the next backup receives them again.
+        _bp_token = self._backup_pending_tokens.pop(wid, None)
         if success:
-            self._change_counts[wid] = 0
             self._pending_entries[wid] = []
+            _remaining = 0
             if self._watcher_mgr:
-                self._watcher_mgr.clear_pending(wid)
+                # Forget only the rows this backup was given; changes that
+                # arrived while it ran are still pending for the next one.
+                self._watcher_mgr.commit_backup(wid, _bp_token)
+                _remaining = self._watcher_mgr.pending_count(wid)
+            self._change_counts[wid] = _remaining
 
             # ── Inject backup-diff changes into history ─────────────────
             # Works for ALL source types (local, network) because it
@@ -27038,6 +27586,12 @@ class MainWindow(QMainWindow):
                 _os_bpf.path.basename(ch.get("path", ""))
                 for ch in diff_changes if ch.get("path")
             }
+            # This handler runs on the UI thread.  A first backup of a big share
+            # reports ~90 000 changes; turning each into a history row (and, with
+            # the History window open, a table row inserted at the top) froze the
+            # screen at "100 %".  history.json keeps at most 5000 rows anyway, so
+            # only the newest rows can ever survive: build those and no more.
+            diff_changes = diff_changes[-_HISTORY_INJECT_MAX:]
             # Also track ALL basenames present in the destination after this backup
             # (= all files in the source snapshot, since sync mode mirrors dest to source).
             # Robocopy firing MODIFIED on pre-existing dest files (e.g. test sheet.xlsx)
@@ -27104,9 +27658,10 @@ class MainWindow(QMainWindow):
                         _bdlog.warning(
                             f"[_on_backup_done] backup_diff history SAVE FAILED: {_save_err!r}"
                         )
-                # Live-update history window if open
+                # Live-update history window if open (newest few only: every
+                # append_entry inserts a table row on the UI thread).
                 if self._history_window and self._history_window.isVisible():
-                    for _he in _injected:
+                    for _he in _injected[-_HISTORY_WINDOW_LIVE_MAX:]:
                         self._history_window.append_entry(_he)
             else:
                 # No local source diff, but the cloud stage may still have pushed
@@ -27119,6 +27674,7 @@ class MainWindow(QMainWindow):
                 for _res in (result.get("destinations_upload") or []):
                     if _res.get("ok"):
                         _cloud_names.extend(_res.get("uploaded_names") or [])
+                _cloud_names = _cloud_names[-_HISTORY_INJECT_MAX:]
                 if _cloud_names:
                     watch_name = self._watch_name_for(wid)
                     ts_iso     = result.get("timestamp", datetime.now().isoformat())
@@ -27152,15 +27708,14 @@ class MainWindow(QMainWindow):
                                 f"[_on_backup_done] cloud_upload history SAVE FAILED: {_save_err!r}"
                             )
                     if self._history_window and self._history_window.isVisible():
-                        for _he in _injected:
+                        for _he in _injected[-_HISTORY_WINDOW_LIVE_MAX:]:
                             self._history_window.append_entry(_he)
             # Clear needs_full_backup flag now that full backup is done
             if BACKEND_AVAILABLE:
                 try:
-                    for w in self.cfg.get("watches", []):
-                        if w["id"] == wid and w.get("needs_full_backup"):
-                            w["needs_full_backup"] = False
-                    config_manager.save(self.cfg)
+                    if any(w["id"] == wid and w.get("needs_full_backup")
+                           for w in self.cfg.get("watches", [])):
+                        self._patch_watch_on_disk(wid, {"needs_full_backup": False})
                 except Exception:
                     pass
 
@@ -27188,16 +27743,14 @@ class MainWindow(QMainWindow):
         # the freshly-reloaded config and save once — no stale overwrites.
         if BACKEND_AVAILABLE:
             try:
-                for w in self.cfg.get("watches", []):
-                    if w["id"] == wid:
-                        w["last_backup_status"]   = "success" if success else "failed"
-                        w["last_backup_duration"] = round(result.get("duration_s", 0), 1)
-                        w["last_failed_files"]    = len(result.get("failed_files", []))
-                        if success:
-                            w.pop("last_error", None)
-                        else:
-                            w["last_error"] = result.get("error", "") or ""
-                config_manager.save(self.cfg)
+                _upd = {
+                    "last_backup_status":   "success" if success else "failed",
+                    "last_backup_duration": round(result.get("duration_s", 0), 1),
+                    "last_failed_files":    len(result.get("failed_files", [])),
+                }
+                if not success:
+                    _upd["last_error"] = result.get("error", "") or ""
+                self._patch_watch_on_disk(wid, _upd, drop=("last_error",) if success else ())
             except Exception:
                 pass
 
@@ -27223,7 +27776,7 @@ class MainWindow(QMainWindow):
 
         # Cloud/remote upload count.  The "files_copied" figure below reflects
         # ONLY the local source→staging copy (robocopy over SMB); a run can
-        # stage 0 new files yet still push gigabytes to Drive/SFTP/WebDAV in a
+        # stage 0 new files yet still push gigabytes to Drive/SFTP in a
         # separate stage.  Surface that count so a Drive-only run isn't reported
         # as a misleading "0 file(s)".
         _cloud_uploaded = 0
@@ -27587,7 +28140,7 @@ class MainWindow(QMainWindow):
         backup_dir = latest.get("backup_dir", "")
         ts = latest.get("timestamp", "")
         try:
-            ts = datetime.fromisoformat(ts).strftime("%b %d, %Y %H:%M")
+            ts = datetime.fromisoformat(ts).strftime(tr("%b %d, %Y %H:%M"))
         except Exception:
             pass
 
@@ -27660,9 +28213,8 @@ class MainWindow(QMainWindow):
             name = "Google Drive"
             if hasattr(self, "_tray"):
                 self._tray.showMessage(
-                    f"⚠ {name}  · Reconnect Required",
-                    f"Your {name} token has expired.\n"
-                    f"Open Settings >Cloud tab >Reconnect.",
+                    tr("⚠ {p0}  · Reconnect Required", p0=name),
+                    tr("Your {p0} token has expired.\nOpen Settings >Cloud tab >Reconnect.", p0=name),
                     QSystemTrayIcon.MessageIcon.Warning, 8000
                 )
             self._append_log(
@@ -27882,6 +28434,7 @@ class MainWindow(QMainWindow):
             return
 
         v = dlg.get_values()
+        _show_exclusion_problems(self, dlg)
         if BACKEND_AVAILABLE:
             try:
                 config_manager.update_watch_meta(
@@ -27986,18 +28539,30 @@ class MainWindow(QMainWindow):
             str(live_watch.get("destination", "")),
         } if n]
         _log_dir = Path(os.environ.get("BACKUPSYS_DATA_DIR", Path(__file__).resolve().parent)) / "logs"
-        _log_files = sorted(_log_dir.glob("backupsys.log*")) if _log_dir.exists() else []
+        # Newest first: backupsys.log, .1, .2 ... (the number grows with age).
+        def _log_age(p):
+            _suf = p.name[len("backupsys.log"):].lstrip(".")
+            return int(_suf) if _suf.isdigit() else 0
+        _log_files = (sorted(_log_dir.glob("backupsys.log*"), key=_log_age)
+                      if _log_dir.exists() else [])
         _extract_lines: list = []
-        _raw_logs: dict = {}
-        for lf in _log_files:
+        _raw_logs: list = []              # files copied whole into the zip
+        for _i, lf in enumerate(_log_files):
+            if _i < DIAG_BUNDLE_LOG_FILES:
+                _raw_logs.append(lf)
+            # The extract covers EVERY kept log file (read line by line, so a
+            # long history does not have to fit in memory).
+            _chunk: list = []
             try:
-                _text = lf.read_text(encoding="utf-8", errors="replace")
+                with open(lf, "r", encoding="utf-8", errors="replace") as _fh:
+                    for _ln in _fh:
+                        _ln = _ln.rstrip("\r\n")
+                        if any(_n in _ln for _n in _needles):
+                            _chunk.append(f"[{lf.name}] {_ln}")
             except Exception:
-                continue
-            _raw_logs[lf.name] = _text
-            for _ln in _text.splitlines():
-                if any(_n in _ln for _n in _needles):
-                    _extract_lines.append(f"[{lf.name}] {_ln}")
+                pass
+            _extract_lines[:0] = _chunk       # older files go in front: oldest first
+        # Oldest lines first, like the log itself.
 
         # ── Environment info ───────────────────────────────────────────────
         _env = "\n".join([
@@ -28022,7 +28587,7 @@ class MainWindow(QMainWindow):
             "  backup_history.json  - this watch's backup runs\n"
             "  change_history.json  - recent file-change events for this watch\n"
             "  log_extract.txt      - log lines that mention this watch\n"
-            "  full_logs/           - raw application logs (fallback)\n\n"
+            "  full_logs/           - newest raw application logs (older ones stay on the PC)\n\n"
             "Passwords, tokens and encryption keys have been removed.\n"
             "Please email this single file to your support contact.\n"
         )
@@ -28053,8 +28618,16 @@ class MainWindow(QMainWindow):
                 z.writestr("log_extract.txt",
                            "\n".join(_extract_lines) if _extract_lines
                            else "(no log lines mentioned this watch by name / id / path)\n")
-                for _name, _text in _raw_logs.items():
-                    z.writestr(f"full_logs/{_name}", _text)
+                for lf in _raw_logs:
+                    try:
+                        z.write(lf, f"full_logs/{lf.name}")
+                    except Exception:
+                        pass
+                z.writestr("full_logs/_LOG_FOLDER.txt",
+                           f"Log folder on this PC: {_log_dir}\n"
+                           f"All {len(_log_files)} kept log file(s) are listed in log_extract.txt "
+                           f"(lines of this watch); the newest {len(_raw_logs)} are copied here whole.\n"
+                           f"Older files stay in the folder above.\n")
         except Exception as e:
             QMessageBox.critical(self, tr("Export Failed"),
                                  tr("Could not write diagnostics file:\n{p0}", p0=e))
@@ -28087,6 +28660,12 @@ class MainWindow(QMainWindow):
                         interval_min=watch.get("interval_min", 0) or self.cfg.get("interval_min", 30),
                         smb_audit_cfg=_nas_cfg_resume,
                     )
+                    # Nothing was watched while paused (stop() also dropped the
+                    # queue): the next backup must scan everything.
+                    try:
+                        self._watcher_mgr._mark_queue_incomplete(watch_id)
+                    except Exception:
+                        pass
                     dest = self._watch_dest(watch)
                     if dest and dest.strip() and dest.strip() != watch["path"].strip():
                         self._watcher_mgr.start(
@@ -28234,7 +28813,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_tray"):
             self._tray.showMessage(
                 APP_NAME,
-                "Integrity check started. Results will appear in the Activity Log.",
+                tr("Integrity check started. Results will appear in the Activity Log."),
                 QSystemTrayIcon.MessageIcon.Information, 3000
             )
 
@@ -28262,19 +28841,24 @@ class MainWindow(QMainWindow):
             if hasattr(self, "_tray"):
                 self._tray.showMessage(
                     APP_NAME,
-                    f"⚠ Integrity check failed for {watch_name}. Check Activity Log.",
+                    tr("⚠ Integrity check failed for {p0}. Check Activity Log.", p0=watch_name),
                     QSystemTrayIcon.MessageIcon.Warning, 5000
                 )
 
     def _on_integrity_run_finished(self, summary: dict):
         """Called after all watches have been integrity-checked in one scheduler run."""
-        total  = summary.get("total", 0)
-        passed = summary.get("passed", 0)
+        # IntegrityWorker emits {"ok", "failed", "skipped"}; "passed"/"total"
+        # are accepted too.  Reading only "total"/"passed" meant the line below
+        # was never logged.
         failed = summary.get("failed", 0)
+        passed = summary.get("passed", summary.get("ok", 0))
+        total  = summary.get("total", passed + failed)
         if total > 0:
             self._append_log(
-                f"✔ Integrity check complete: {passed}/{total} passed"
-                + (f", {failed} failed" if failed else "")
+                tr("✔ Integrity check complete: {p0}/{p1} passed, {p2} failed",
+                   p0=passed, p1=total, p2=failed)
+                if failed else
+                tr("✔ Integrity check complete: {p0}/{p1} passed", p0=passed, p1=total)
             )
 
     def _on_disk_space_warning(self, free_gb: float):
@@ -28283,7 +28867,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_tray"):
             self._tray.showMessage(
                 APP_NAME,
-                f"⚠ Low disk space on backup destination: {free_gb:.1f} GB free",
+                tr("⚠ Low disk space on backup destination: {p0} GB free", p0=f"{free_gb:.1f}"),
                 QSystemTrayIcon.MessageIcon.Warning, 5000
             )
 
@@ -28295,7 +28879,7 @@ class MainWindow(QMainWindow):
             self.hide()
             self._tray.showMessage(
                 APP_NAME,
-                "Running in background. Click the tray icon to reopen.",
+                tr("Running in background. Click the tray icon to reopen."),
                 QSystemTrayIcon.MessageIcon.Information, 2500
             )
         else:
@@ -28423,7 +29007,7 @@ class GlobalTrendDialog(QDialog):
         if n <= 0:
             return "0 B"
         for unit in ("B", "KB", "MB", "GB", "TB"):
-            if n < 1024:
+            if n < 1024 and (unit == "B" or round(n, 1) < 1024):
                 return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
             n /= 1024
         return f"{n:.1f} PB"
@@ -28439,12 +29023,14 @@ class GlobalTrendDialog(QDialog):
             st = (entry.get("status") or "").lower()
             if st == "success":
                 success += 1
-            elif st == "failure":
+            elif _history_status_kind(st) == "failure":
                 failure += 1
             bc = entry.get("bytes_copied") or entry.get("size_bytes") or 0
             total_bytes += bc
 
-            ts = entry.get("timestamp") or entry.get("time") or ""
+            # FIX: history entries use started_at/finished_at; reading only "timestamp"
+            # put every run in an "unknown" day bucket.
+            ts = entry.get("timestamp") or entry.get("time") or entry.get("started_at") or entry.get("finished_at") or ""
             try:
                 day = datetime.fromisoformat(ts).strftime("%Y-%m-%d")
             except Exception:
@@ -28453,7 +29039,7 @@ class GlobalTrendDialog(QDialog):
             rec["bytes"] += bc
             if st == "success":
                 rec["success"] += 1
-            elif st == "failure":
+            elif _history_status_kind(st) == "failure":
                 rec["failure"] += 1
 
         # Build sorted daily list (last 60 days)
@@ -28472,7 +29058,7 @@ class GlobalTrendDialog(QDialog):
             st = (entry.get("status") or "").lower()
             if st == "success":
                 rec["success"] += 1
-            elif st == "failure":
+            elif _history_status_kind(st) == "failure":
                 rec["failure"] += 1
             rec["bytes"] += entry.get("bytes_copied") or entry.get("size_bytes") or 0
 
@@ -29042,9 +29628,10 @@ class HistoryWindow(QDialog):
 
         self._fs_table.setSortingEnabled(True)
         noun = "match" if matches == 1 else "matches"
-        detail = f"  ({scanned} snapshots scanned)" if scanned else "  (no snapshots found)"
+        detail = (tr("  ({n} snapshots scanned)", n=scanned) if scanned
+                  else tr("  (no snapshots found)"))
         if errors:
-            detail += f"  ⚠ {errors} unreadable"
+            detail += tr("  ⚠ {n} unreadable", n=errors)
         self._fs_status.setText(tr("{p0} {p1} for \u201c{p2}\u201d{p3}", p0=matches, p1=noun, p2=query, p3=detail))
 
     def _populate_queue(self, queue: list):
@@ -29644,36 +30231,43 @@ class TrayApp:
 # ── Entry Point ────────────────────────────────────────────────────────────────
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _acquire_single_instance_lock():
+def _acquire_single_instance_lock(wait_s: float = 0.0):
     """
     Prevent multiple instances of the app running simultaneously.
     Returns a file handle that must be kept open for the lifetime of the process.
     Returns None only if another instance is confirmed running.
+
+    ``wait_s`` > 0 retries for that many seconds: a freshly restarted instance
+    (--restarted) must give the old one time to exit and release the lock.
     """
     import tempfile
+    import time as _time
     lock_path = Path(tempfile.gettempdir()) / "backupsys.lock"
-    try:
-        if os.name == "nt":
-            import msvcrt
-            fh = open(lock_path, "w")
-            try:
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                return fh
-            except OSError:
-                fh.close()
-                return None
-        else:
-            import fcntl
-            fh = open(lock_path, "w")
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return fh
-            except OSError:
-                fh.close()
-                return None
-    except Exception as e:
-        logger.warning(f"[lock] exception acquiring lock (allowing start): {e}")
-        return "FALLBACK"
+    deadline = _time.monotonic() + max(0.0, float(wait_s or 0.0))
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh = open(lock_path, "w")
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    return fh
+                except OSError:
+                    fh.close()
+            else:
+                import fcntl
+                fh = open(lock_path, "w")
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return fh
+                except OSError:
+                    fh.close()
+        except Exception as e:
+            logger.warning(f"[lock] exception acquiring lock (allowing start): {e}")
+            return "FALLBACK"
+        if _time.monotonic() >= deadline:
+            return None
+        _time.sleep(0.25)
 
 
 def main():
@@ -29754,8 +30348,16 @@ def main():
         sys.exit(1)
     sys.excepthook = _excepthook
 
+    # ── Language selection ────────────────────────────────────────────────────
+    # Applied on restart: read the saved language BEFORE any UI is built so every
+    # tr() call renders in the chosen language. Defaults to Japanese (see i18n).
+    # Done before the single-instance guard: its "already running" dialog used to
+    # be shown in the default language whatever the user had chosen.
+    set_language(QSettings(SETTINGS_ORG, SETTINGS_APP).value("language", "ja"))
+
     # Single-instance guard
-    _lock_fh = _acquire_single_instance_lock()
+    _lock_fh = _acquire_single_instance_lock(
+        wait_s=15.0 if "--restarted" in sys.argv else 0.0)
     if _lock_fh is None:
         _tmp_app = QApplication.instance() or QApplication(sys.argv)
         QMessageBox.warning(None, APP_NAME,
@@ -29772,17 +30374,11 @@ def main():
     app._no_wheel_edit_filter = _NoWheelEditFilter(app)
     app.installEventFilter(app._no_wheel_edit_filter)
 
-    # ── Language selection ────────────────────────────────────────────────────
-    # Applied on restart: read the saved language BEFORE any UI is built so every
-    # tr() call renders in the chosen language. Defaults to Japanese (see i18n).
-    _s_lang = QSettings(SETTINGS_ORG, SETTINGS_APP)
-    set_language(_s_lang.value("language", "ja"))
-
     # ── Qt's own dialog-button translations (Yes / No / OK / Cancel) ───────────
     # Our tr() only covers app strings. QMessageBox standard buttons come from
     # Qt's built-in catalog (qtbase_<lang>.qm), which isn't loaded by default —
     # so without this those buttons stay English even in the Japanese UI.
-    _qt_lang = str(_s_lang.value("language", "ja")).strip() or "ja"
+    _qt_lang = get_language()      # the normalised code set_language() settled on
     if _qt_lang != "en":
         try:
             from PyQt6.QtCore import QTranslator, QLibraryInfo
@@ -29813,6 +30409,16 @@ def main():
     app.setStyleSheet(LIGHT_STYLE if _active_theme == "light" else DARK_STYLE)
     app.setProperty("theme", _active_theme)
 
+    # Launched by the logon task (--startup): Explorer's tray may not exist yet, so
+    # wait for it instead of falling back to tray-less "window mode" forever.
+    _from_startup = "--startup" in sys.argv
+    if _from_startup:
+        import time as _t
+        _deadline = _t.time() + 120
+        while not QSystemTrayIcon.isSystemTrayAvailable() and _t.time() < _deadline:
+            app.processEvents()
+            _t.sleep(1.0)
+
     if not QSystemTrayIcon.isSystemTrayAvailable():
         # QMessageBox.critical(None, APP_NAME,
         #     "System tray is not available on this system.")
@@ -29828,8 +30434,14 @@ def main():
     if first_launch:
         s.setValue("launched_before", True)
         QTimer.singleShot(800, tray_app.window._maybe_run_setup_wizard)
+        if BACKEND_AVAILABLE:
+            QTimer.singleShot(2500, _enable_startup_on_first_launch)
 
-    QTimer.singleShot(0, tray_app._show_window)
+    # At Windows logon start quietly in the tray; otherwise show the dashboard.
+    if not (_from_startup and not window_mode):
+        QTimer.singleShot(0, tray_app._show_window)
+    if BACKEND_AVAILABLE:
+        QTimer.singleShot(3000, _migrate_startup_entry)
     ret = app.exec()
     sys.exit(ret)
 

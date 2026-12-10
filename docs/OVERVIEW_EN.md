@@ -56,16 +56,7 @@ This is the feature that sets the program apart, and it matters most on shared f
 | **Works with colleagues' shared folders** | Including folders hosted on other people's PCs. |
 | **Says "Unknown" rather than guessing** | If it cannot be certain who made a change, it says so honestly instead of naming the wrong person. You can trust what the record tells you. |
 
-## 5. Getting files back
-
-| Feature | What it means for you |
-|---|---|
-| **Restore from any past backup** | Pick a date, pick where to put the files, and get them back. |
-| **Put files back where they came from** | Restores straight to the original folder in one step. |
-| **Rewind a folder to how it was on a given day** | Reconstructs the folder exactly as it looked at a chosen point in time. |
-| **Find a file across all backups** | Search for a filename across every folder's backups at once, and see which backup contains it. Useful when you know the name but not where or when. |
-
-## 6. Keeping an eye on things
+## 5. Keeping an eye on things
 
 | Feature | What it means for you |
 |---|---|

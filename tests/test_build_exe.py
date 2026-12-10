@@ -316,3 +316,12 @@ class TestBundleConfigCleanup:
         _exec_build(tmp_path, pyinstaller_rc=1)
         bundle_cfg = tmp_path / ".bundle_config.json"
         assert not bundle_cfg.exists(), ".bundle_config.json was not cleaned up after failure"
+
+
+def test_build_bundles_translations_folder():
+    """Japanese is the default UI language: a build that drops translations/
+    ships an English-only app, so the PyInstaller command must bundle it."""
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "build_exe.py").read_text(encoding="utf-8")
+    assert "'translations'" in src and "--add-data" in src
+    assert (Path(__file__).resolve().parent.parent / "translations" / "ja.json").is_file()

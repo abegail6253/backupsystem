@@ -1,16 +1,14 @@
 """
 tests/test_backup_engine_integration.py — End-to-end integration tests
 =======================================================================
-Tests the full backup → restore cycle using real temp directories.
+Tests the full backup cycle using real temp directories.
 No mocking of file I/O — these tests exercise the actual copy, hash,
-manifest-write, and restore paths in backup_engine.py.
+manifest-write, and verification paths in backup_engine.py.
 
 Covers:
   - run_backup():  full backup, incremental backup, dry-run, cancellation,
                    file exclusion, size-limit filtering, encryption round-trip
-  - restore_backup(): restores files with correct content, overwrites/skips
-                      correctly, handles missing/corrupt manifests gracefully
-  - End-to-end:    backup + restore → restored files byte-identical to source
+  - End-to-end:    backed-up files byte-identical to source (plain / encrypted)
 
 Run:
     pytest tests/test_backup_engine_integration.py -v
@@ -48,6 +46,15 @@ def _tree(root: Path) -> dict[str, bytes]:
         for p in sorted(root.rglob("*"))
         if p.is_file()
     }
+
+
+def _read_backed_up(backup_dir, rel: str, key=None) -> bytes:
+    """Return the original bytes of *rel* as stored in a backup directory
+    (decrypting with *key* when the backup was encrypted)."""
+    data = (Path(backup_dir) / rel).read_bytes()
+    if key is not None:
+        data = be._decrypt_bytes(data, key)
+    return data
 
 
 def _run_backup(source, destination, watch_id="w_test", watch_name="Test",
@@ -285,128 +292,57 @@ class TestRunBackupEncryption:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# restore_backup
-# ═══════════════════════════════════════════════════════════════════════════════
-
-class TestRestoreBackup:
-    def _backup_and_get_dir(self, src, dest, **kw) -> str:
-        result = _run_backup(src, dest, **kw)
-        assert result["status"] == "success"
-        return result["backup_dir"]
-
-    def test_restore_returns_ok_true(self, tmp_path):
-        src = tmp_path / "src"; _write(src / "f.txt", b"data")
-        bd = self._backup_and_get_dir(src, tmp_path / "dest")
-        result = be.restore_backup(bd, str(tmp_path / "restored"))
-        assert result["ok"] is True
-
-    def test_restored_file_content_matches_source(self, tmp_path):
-        src = tmp_path / "src"; _write(src / "hello.txt", b"hello world")
-        bd = self._backup_and_get_dir(src, tmp_path / "dest")
-        restore_dir = tmp_path / "restored"
-        be.restore_backup(bd, str(restore_dir))
-        restored = restore_dir / "hello.txt"
-        assert restored.exists()
-        assert restored.read_bytes() == b"hello world"
-
-    def test_restore_count_matches_backed_up_files(self, tmp_path):
-        src = tmp_path / "src"
-        for i in range(4):
-            _write(src / f"file{i}.txt", b"content")
-        bd = self._backup_and_get_dir(src, tmp_path / "dest")
-        result = be.restore_backup(bd, str(tmp_path / "restored"))
-        assert result["files_restored"] == 4
-
-    def test_nested_files_restored(self, tmp_path):
-        src = tmp_path / "src"
-        _write(src / "sub" / "deep.txt", b"deep")
-        bd = self._backup_and_get_dir(src, tmp_path / "dest")
-        restore_dir = tmp_path / "restored"
-        be.restore_backup(bd, str(restore_dir))
-        assert (restore_dir / "sub" / "deep.txt").read_bytes() == b"deep"
-
-    def test_missing_manifest_returns_error(self, tmp_path):
-        empty_dir = tmp_path / "no_manifest"; empty_dir.mkdir()
-        result = be.restore_backup(str(empty_dir), str(tmp_path / "out"))
-        assert result["ok"] is False
-        assert result["error"]
-
-    def test_corrupt_manifest_returns_error(self, tmp_path):
-        bd = tmp_path / "bad_backup"; bd.mkdir()
-        (bd / "MANIFEST.json").write_text("{ not valid json }")
-        result = be.restore_backup(str(bd), str(tmp_path / "out"))
-        assert result["ok"] is False
-
-    def test_overwrite_false_skips_existing(self, tmp_path):
-        src = tmp_path / "src"; _write(src / "f.txt", b"original")
-        bd = self._backup_and_get_dir(src, tmp_path / "dest")
-        restore_dir = tmp_path / "restored"
-        _write(restore_dir / "f.txt", b"existing")
-        result = be.restore_backup(bd, str(restore_dir), overwrite=False)
-        # Existing file must not be overwritten
-        assert (restore_dir / "f.txt").read_bytes() == b"existing"
-        assert result["skipped"] >= 1
-
-    def test_overwrite_true_replaces_existing(self, tmp_path):
-        src = tmp_path / "src"; _write(src / "f.txt", b"new content")
-        bd = self._backup_and_get_dir(src, tmp_path / "dest")
-        restore_dir = tmp_path / "restored"
-        _write(restore_dir / "f.txt", b"old content")
-        be.restore_backup(bd, str(restore_dir), overwrite=True)
-        assert (restore_dir / "f.txt").read_bytes() == b"new content"
-
-    def test_progress_callback_fired(self, tmp_path):
-        src = tmp_path / "src"
-        for i in range(3):
-            _write(src / f"f{i}.txt", b"x")
-        bd = self._backup_and_get_dir(src, tmp_path / "dest")
-        calls = []
-        be.restore_backup(bd, str(tmp_path / "restored"),
-                          progress_cb=lambda *a, **kw: calls.append(a))
-        assert len(calls) >= 1
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# End-to-end: backup → restore → verify byte-for-byte identity
+# End-to-end: backup → verify byte-for-byte identity of the backed-up files
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class TestEndToEnd:
     def test_full_roundtrip_simple(self, tmp_path):
-        """Back up a small tree and restore it — every file must be identical."""
+        """Back up a small tree — every backed-up file must be identical."""
         src = tmp_path / "src"
         _write(src / "readme.md",           b"# Readme")
         _write(src / "data" / "values.csv", b"a,b,c\n1,2,3\n")
         _write(src / "data" / "info.txt",   b"some info")
 
-        dest    = tmp_path / "dest"
-        restore = tmp_path / "restore"
+        dest = tmp_path / "dest"
 
         result = _run_backup(src, dest)
         assert result["status"] == "success"
 
-        rr = be.restore_backup(result["backup_dir"], str(restore))
-        assert rr["ok"] is True
-
-        # Every source file must appear in the restore with identical bytes
+        # Every source file must appear in the backup with identical bytes
         for rel, content in _tree(src).items():
-            restored_file = restore / rel
-            assert restored_file.exists(), f"Missing after restore: {rel}"
-            assert restored_file.read_bytes() == content, f"Content mismatch: {rel}"
+            assert (Path(result["backup_dir"]) / rel).exists(), f"Missing in backup: {rel}"
+            assert _read_backed_up(result["backup_dir"], rel) == content, f"Content mismatch: {rel}"
+        assert be.validate_backup(result["backup_dir"])["valid"] is True
+
+    @pytest.mark.parametrize("encrypted", [False, True])
+    def test_verify_after_backup_reports_ok(self, tmp_path, encrypted):
+        """verify_after=True must re-check the finished backup (regression:
+        it used to call a removed function and always report failure)."""
+        kw = {}
+        if encrypted:
+            if not be.CRYPTO_AVAILABLE:
+                pytest.skip("cryptography not installed")
+            kw["encrypt_key"] = be.generate_encryption_key()
+        src = tmp_path / "src"
+        _write(src / "a.txt", b"alpha")
+        _write(src / "sub" / "b.txt", b"bravo")
+        result = _run_backup(src, tmp_path / "dest", verify_after=True, **kw)
+        assert result["status"] == "success"
+        assert result["verify_ok"] is True, result["verify_errors"]
+        assert result["verify_errors"] == []
 
     def test_full_roundtrip_binary_files(self, tmp_path):
-        """Binary content (e.g. images) must survive backup → restore intact."""
+        """Binary content (e.g. images) must be stored intact."""
         src = tmp_path / "src"
         binary = bytes(range(256)) * 100
         _write(src / "binary.bin", binary)
 
-        dest    = tmp_path / "dest"
-        restore = tmp_path / "restore"
-        result  = _run_backup(src, dest)
-        be.restore_backup(result["backup_dir"], str(restore))
-        assert (restore / "binary.bin").read_bytes() == binary
+        dest   = tmp_path / "dest"
+        result = _run_backup(src, dest)
+        assert _read_backed_up(result["backup_dir"], "binary.bin") == binary
 
-    def test_incremental_then_restore(self, tmp_path):
-        """Two incremental backups; restore from the second must reflect all changes."""
+    def test_incremental_backup_contains_changes(self, tmp_path):
+        """Two incremental backups; the second must contain the changed and new files."""
         src = tmp_path / "src"
         _write(src / "a.txt", b"version 1")
         dest = tmp_path / "dest"
@@ -419,13 +355,11 @@ class TestEndToEnd:
         r2 = _run_backup(src, dest, previous_snapshot=r1["snapshot"])
         assert r2["status"] == "success"
 
-        restore = tmp_path / "restore"
-        rr = be.restore_backup(r2["backup_dir"], str(restore))
-        assert rr["ok"] is True
-        assert (restore / "b.txt").read_bytes() == b"brand new"
+        assert _read_backed_up(r2["backup_dir"], "b.txt") == b"brand new"
+        assert _read_backed_up(r2["backup_dir"], "a.txt") == b"version 2"
 
     def test_encrypted_roundtrip(self, tmp_path):
-        """Encrypt during backup; restore with correct key must yield original bytes."""
+        """Encrypt during backup; decrypting with the correct key must yield original bytes."""
         if not be.CRYPTO_AVAILABLE:
             pytest.skip("cryptography not installed")
 
@@ -435,13 +369,11 @@ class TestEndToEnd:
         result = _run_backup(src, dest, encrypt_key=key)
         assert result["status"] == "success"
 
-        restore = tmp_path / "restore"
-        rr = be.restore_backup(result["backup_dir"], str(restore), encrypt_key=key)
-        assert rr["ok"] is True
-        assert (restore / "secret.txt").read_bytes() == b"my secret data"
+        assert _read_backed_up(result["backup_dir"], "secret.txt") != b"my secret data"
+        assert _read_backed_up(result["backup_dir"], "secret.txt", key) == b"my secret data"
 
-    def test_restore_wrong_key_does_not_return_plaintext(self, tmp_path):
-        """Restoring with a wrong key must not produce readable plaintext."""
+    def test_wrong_key_does_not_return_plaintext(self, tmp_path):
+        """Decrypting with a wrong key must fail rather than produce plaintext."""
         if not be.CRYPTO_AVAILABLE:
             pytest.skip("cryptography not installed")
 
@@ -450,14 +382,8 @@ class TestEndToEnd:
         key2 = be.generate_encryption_key()
         result = _run_backup(src, tmp_path / "dest", encrypt_key=key)
 
-        restore = tmp_path / "restore"
-        rr = be.restore_backup(result["backup_dir"], str(restore), encrypt_key=key2)
-        restored = restore / "secret.txt"
-        if restored.exists():
-            assert restored.read_bytes() != b"classified"
-        else:
-            # Decryption failure may simply skip the file and report an error
-            assert rr["errors"] or not rr["ok"]
+        with pytest.raises(Exception):
+            _read_backed_up(result["backup_dir"], "secret.txt", key2)
 
 
 
@@ -525,7 +451,7 @@ class TestRotateEncryptionKey:
         # Both data files rotated — not just the manifest.
         assert rot["files_rotated"] == 2
 
-    def test_restore_with_new_key_succeeds_after_rotation(self, tmp_path):
+    def test_new_key_decrypts_after_rotation(self, tmp_path):
         src = tmp_path / "src"
         _write(src / "a.txt", b"alpha data")
         key = be.generate_encryption_key()
@@ -535,10 +461,7 @@ class TestRotateEncryptionKey:
         new_key = be.generate_encryption_key()
         be.rotate_encryption_key(bdir, key, new_key)
 
-        restore = tmp_path / "restore"
-        rr = be.restore_backup(bdir, str(restore), encrypt_key=new_key)
-        assert rr["ok"] is True
-        assert (restore / "a.txt").read_bytes() == b"alpha data"
+        assert _read_backed_up(bdir, "a.txt", new_key) == b"alpha data"
 
     def test_old_key_rejected_after_rotation(self, tmp_path):
         src = tmp_path / "src"
@@ -550,9 +473,8 @@ class TestRotateEncryptionKey:
         new_key = be.generate_encryption_key()
         be.rotate_encryption_key(bdir, key, new_key)
 
-        restore = tmp_path / "restore"
-        rr = be.restore_backup(bdir, str(restore), encrypt_key=key)
-        assert rr["ok"] is False
+        with pytest.raises(Exception):
+            _read_backed_up(bdir, "a.txt", key)
 
     def test_validate_passes_after_rotation(self, tmp_path):
         src = tmp_path / "src"

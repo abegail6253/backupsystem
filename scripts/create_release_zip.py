@@ -22,6 +22,8 @@ from datetime import datetime
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 ROOT     = Path(__file__).resolve().parent.parent  # go up from scripts/ to project root
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_repo_hygiene  # noqa: E402  (shared with CI and tests/test_repo_hygiene.py)
 
 # ── Version ───────────────────────────────────────────────────────────────────
 def _get_app_version():
@@ -62,8 +64,20 @@ SAFE_SOURCE_FILES = [
     "Procfile",
     "build_exe.py",
     "scripts/create_release_zip.py",
+    "scripts/check_repo_hygiene.py",
+    "scripts/unc_notify_smoke.py",
     ".github/workflows/ci.yml",
     "credential_store.py",
+    "i18n.py",
+    "handlers/__init__.py",
+    "handlers/base.py",
+    "handlers/add_handler.py",
+    "handlers/delete_handler.py",
+    "handlers/modify_handler.py",
+    "handlers/rename_handler.py",
+    "translations/en.json",
+    "translations/ja.json",
+    "templates/__init__.py",
     "templates/dashboard.html",
     "templates/dashboard_login.html",
     "README.md",
@@ -80,7 +94,10 @@ SAFE_SOURCE_FILES = [
 SAFE_TEST_FILES = [
     "tests/__init__.py",
     "tests/conftest.py",
-    "tests/test_backup_engine.py",
+    "tests/test_fastpath_and_restart_2026_11_03.py",
+    "tests/test_transport_ftp_real.py",
+    "tests/test_transport_sftp_fakes.py",
+    "tests/test_watcher_real_fs.py",
     "tests/test_backup_engine_integration.py",
     "tests/test_backupsys_api.py",
     "tests/test_backupsys_cli.py",
@@ -92,10 +109,61 @@ SAFE_TEST_FILES = [
     "tests/test_setup_wizard.py",
     "tests/test_encryption.py",
     "tests/test_integrity_scheduler.py",
+    "tests/test_i18n.py",
+    "tests/test_i18n_coverage.py",
+    "tests/test_handlers_regressions.py",
+    "tests/test_handlers_review_2026_11_03.py",
+    "tests/test_handlers_review_2026_11_04.py",
+    "tests/test_handlers_review_2026_11_04_b.py",
+    "tests/test_delete_unready_index_2026_11_05.py",
+    "tests/test_review_2026_11_05.py",
+    "tests/test_engine_junk_patterns_2026_11_06.py",
+    "tests/test_expansion_cap_overflow_2026_11_05.py",
+    "tests/test_smtp_insecure_auth_2026_11_05.py",
+    "tests/test_pending_during_backup_2026_11_05.py",
+    "tests/test_poll_scan_load_2026_11_06.py",
+    "tests/test_log_flood_2026_11_06.py",
+    "tests/test_parallel_listing_2026_11_09.py",
+    "tests/test_scan_stall_2026_11_09.py",
+    "tests/test_exclusion_parity_2026_11_03.py",
+    "tests/test_fastpath_model_2026_11_03.py",
+    "tests/test_durability_2026_11_03.py",
+    "tests/test_remote_download_names_2026_11_03.py",
+    "tests/test_regressions_2026_10.py",
+    "tests/test_review_2026_10_23.py",
+    "tests/test_review_2026_10_23_b.py",
+    "tests/test_review_2026_10_27_c.py",
+    "tests/test_review_2026_10_27_d.py",
+    "tests/test_sftp_host_key.py",
+    "tests/test_hardening_2026_10_27.py",
+    "tests/test_slow_link_2026_10_27.py",
+    "tests/test_slow_link_2026_10_27_b.py",
+    "tests/test_slow_link_2026_10_27_c.py",
+    "tests/test_exclusions_progress_2026_10_28.py",
+    "tests/test_app_owned_folders_2026_11_03.py",
+    "tests/test_review_2026_10_28.py",
+    "tests/test_review_2026_10_29_b.py",
+    "tests/test_rotate_atomic_2026_10_29.py",
+    "tests/test_rotate_desktop_flow_2026_10_29.py",
+    "tests/test_rate_limit_sweep_2026_10_29.py",
+    "tests/test_watcher_review_2026_10_29_c.py",
+    "tests/test_watcher_unc_notify_2026_10_29_d.py",
+    "tests/test_api_signature_v2_2026_10_28.py",
+    "tests/test_config_update_2026_10_28.py",
+    "tests/test_notification_tolerance_2026_10_28.py",
     "tests/test_notification_utils.py",
     "tests/test_transport_utils.py",
     "tests/test_watcher.py",
 ]
+
+# The list above drifted from the real tests/ folder (CI and the changelog name
+# test files that were never shipped), so every tests/test_*.py is included too.
+# Only real test modules are picked up: nothing here can carry secrets or state.
+SAFE_TEST_FILES += sorted(
+    p.relative_to(ROOT).as_posix()
+    for p in (ROOT / "tests").glob("test_*.py")
+    if p.relative_to(ROOT).as_posix() not in SAFE_TEST_FILES
+)
 
 # ── Template files (generated from memory — never copied from disk) ───────────
 _SEP = "═" * 78
@@ -192,6 +260,12 @@ TEMPLATE_FILES = {
         "# 0 (the default) means unlimited — set up external disk monitoring instead.\n"
         "# Example — 50 GB:\n"
         "# BACKUPSYS_STORAGE_QUOTA_BYTES=53687091200\n"
+        "\n"
+        "# ── Request-signature rollout (optional) ─────────────────────────────────────\n"
+        "# 1 (default) = also accept the old v1 signature (body only, replayable).\n"
+        "# Set to 0 once every client sends X-BackupSys-Signature-Version: 2 -\n"
+        "# until then replay protection can be bypassed by replaying as v1.\n"
+        "# BACKUPSYS_ALLOW_LEGACY_SIGS=1\n"
     ),
     "config.template.json": json.dumps({
         "destination": "./backups",
@@ -259,7 +333,6 @@ TEMPLATE_FILES = {
             "notify_on_failure": True,
         },
         "dest_https": {"url": "", "token": "", "verify_ssl": True},
-        "dest_webdav": {"url": "", "username": "", "__password_note": "Store via Settings UI (OS keyring) or use an environment variable — never paste passwords here", "webdav_root": "", "remote_path": "", "verify_ssl": True},
         "dest_rclone": {
             "__note": "Set dest_type to 'rclone'. Run 'rclone config' to create a named remote, then set 'remote' to the name shown by 'rclone listremotes'.",
             "remote": "",
@@ -291,7 +364,6 @@ BLOCKED_NAMES = {
     "clear_admin.py",
     "live_dest_tests.py",
     "setup_cloud_dev.py",
-    "env.developer",
     ".env.developer",
 }
 
@@ -344,6 +416,22 @@ def _should_block(rel: Path) -> str | None:
     return None
 
 
+def _verify_zip(zip_path: Path) -> list[str]:
+    """Problems in the BUILT zip: an empty .py module (except __init__.py).
+
+    The zip is what gets shipped, so it is checked as well as the source tree:
+    a 0-byte tests/test_backup_engine.py once went out in a release that was
+    reported "clean".
+    """
+    bad = []
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            name = Path(info.filename)
+            if name.suffix == ".py" and name.name != "__init__.py" and info.file_size == 0:
+                bad.append(info.filename)
+    return bad
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     print(f"\n{'='*60}")
@@ -356,6 +444,15 @@ def main():
         print("     Document your changes before releasing — update CHANGELOG.md first.")
         sys.exit(1)
     print("  ✅  CHANGELOG.md present")
+
+    problems = check_repo_hygiene.find_problems(ROOT)
+    if problems:
+        print("  ❌  ABORT: truncated or empty source files:")
+        for p in problems:
+            print(f"       - {p}")
+        print("     Restore them from version control / backup (or delete them on purpose).")
+        sys.exit(1)
+    print("  ✅  No empty .py files; every test module defines tests")
 
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -407,6 +504,14 @@ def main():
             zf.writestr(tname, content)
             included.append(tname)
             print(f"  ✅  {tname}  (generated template)")
+
+    empty_in_zip = _verify_zip(zip_path)
+    if empty_in_zip:
+        zip_path.unlink(missing_ok=True)
+        print("\n  ❌  ABORT: the built zip contained empty .py files (zip deleted):")
+        for n in empty_in_zip:
+            print(f"       - {n}")
+        sys.exit(1)
 
     sha256 = hashlib.sha256(zip_path.read_bytes()).hexdigest()
     checksum_path = zip_path.with_suffix(".sha256")

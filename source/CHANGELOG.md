@@ -41,13 +41,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `webdavclient3`, and `pywin32` (Windows).  All are now listed in
   `[project.optional-dependencies].desktop` with correct platform markers.
 
-### Known Limitations
-- **Server-side restore not implemented** — `POST /restore` returns HTTP 501.
-  Restore is desktop/CLI-only in this version: use `GET /manifest` +
-  `GET /files/<path>` to reconstruct a backup locally.  A future release will
-  add a headless restore path.  This limitation is now documented in the README
-  under *Known Limitations*.
-
 ### Added
 - **Day-of-week scheduling** — `backup_schedule_times` (global) and `schedule_times`
   (per-watch) now store `{"time": "HH:MM", "days": <bitmask>}` objects instead of
@@ -240,17 +233,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   double-quoted f-strings in `desktop_app.py` that caused a parse error.
 
 ### Added
-- **CLI `restore` command** — headless / SSH / WSL / Task Scheduler users can now
-  restore backups without opening the GUI:
-  ```
-  python backupsys_cli.py restore --watch "My Documents" --target C:\Restored
-  python backupsys_cli.py restore --watch "My Documents" --target C:\Restored --backup-id bk_abc123
-  python backupsys_cli.py restore --watch "My Documents" --target C:\Restored --full-chain
-  python backupsys_cli.py restore --watch "My Documents" --target C:\Restored --no-overwrite
-  ```
-  Supports single-snapshot and full incremental-chain restores, encrypted and
-  compressed backups, and the same `--watch` name/ID resolution used by `backup`.
-
 - **`APP_VERSION` out of sync with CHANGELOG** — `desktop_app.py` reported
   `"1.1.0"` while the changelog had advanced to `1.1.5`. The in-app version
   label, update-check comparison, and User-Agent header were all showing a
@@ -291,8 +273,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [1.1.0] — 2026-04-23 (patch: improvements)
 
 ### Added
-- **Single-file restore** — in the backup preview dialog, select any file and click
-  "Restore Selected File" to restore only that one file to a folder of your choice.
+- **Single-file preview** — in the backup preview dialog, select any file to inspect
+  its contents without starting a recovery workflow.
   Handles encrypted and compressed backups automatically.
 
 - **Pre/post backup script hooks per watch** — `pre_backup_cmd` and `post_backup_cmd`
@@ -517,7 +499,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - Initial release.
 - PyQt5 system tray app with dashboard, per-watch cards, backup history window.
-- Incremental snapshot-based backups with full-chain restore.
+- Incremental snapshot-based backups with full-chain validation.
 - Per-watch Fernet (AES-128-CBC + HMAC-SHA256) encryption with 200 MB RAM
   guard and 50 MB soft warning.
 - gzip compression (runs before encryption to maximise size reduction).

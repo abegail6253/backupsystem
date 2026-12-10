@@ -3330,7 +3330,7 @@ class EditWatchDialog(QDialog):
         self.encrypt_input.setToolTip(
             "AES encryption key for this watch.\n"
             "Generate one: python -c \"from backup_engine import generate_encryption_key; print(generate_encryption_key())\"\n"
-            "⚠ Store your key safely  · without it backups cannot be restored!"
+            "⚠ Store your key safely  · without it the watch cannot be decrypted later."
         )
         gen_key_btn = QPushButton("Generate")
         gen_key_btn.setObjectName("secondary")
@@ -3715,7 +3715,7 @@ class EditWatchDialog(QDialog):
                 self, "Key Generated",
                 f"A new encryption key has been generated and copied to your clipboard.\n\n"
                 f"⚠ IMPORTANT: Save this key somewhere safe!\n"
-                f"Without it you cannot restore your encrypted backups.\n\n{key}"
+                f"Without it the encrypted watch data cannot be opened later.\n\n{key}"
             )
         except Exception as e:
             self.error_lbl.setText(f"Key generation failed: {e}")
@@ -4458,7 +4458,7 @@ class AddWatchDialog(QDialog):
                 self, "Key Generated",
                 f"A new encryption key has been generated and copied to your clipboard.\n\n"
                 f"⚠ IMPORTANT: Save this key somewhere safe!\n"
-                f"Without it you cannot restore your encrypted backups.\n\n{key}"
+                f"Without it the encrypted watch data cannot be opened later.\n\n{key}"
             )
         except Exception as e:
             self._err_label.setText(f"Key generation failed: {e}")
@@ -5166,7 +5166,7 @@ class AdminPanel(QDialog):
         self._run_integrity_btn = QPushButton("🔍  Run Integrity Check Now")
         self._run_integrity_btn.setToolTip(
             "Immediately run an integrity check on all watches, bypassing the\n"
-            "scheduled interval. Useful after a restore or when troubleshooting."
+            "scheduled interval. Useful when troubleshooting backup integrity."
         )
         self._run_integrity_btn.clicked.connect(self._trigger_integrity_check_now)
         integ_layout.addWidget(self._run_integrity_btn)
@@ -8026,8 +8026,6 @@ class WatchCard(QFrame):
     full_backup_requested     = pyqtSignal(dict)  # watch  · force full backup
     dry_run_requested         = pyqtSignal(dict)  # watch  · preview only
     validate_requested        = pyqtSignal(dict)
-    restore_requested         = pyqtSignal(dict)
-    restore_to_original_requested = pyqtSignal(dict)
     pause_requested           = pyqtSignal(str, bool)   # watch_id, paused
     pause_backup_requested    = pyqtSignal(str)         # watch_id  · pause running backup
     resume_backup_requested   = pyqtSignal(str)         # watch_id  · resume paused backup
@@ -8266,15 +8264,6 @@ class WatchCard(QFrame):
         act_validate = more_menu.addAction("▶ Validate")
         act_validate.triggered.connect(lambda: self.validate_requested.emit(self.watch))
 
-        more_menu.addSeparator()
-
-        act_restore = more_menu.addAction("↩ Restore")
-        act_restore.triggered.connect(lambda: self.restore_requested.emit(self.watch))
-
-        act_restore_orig = more_menu.addAction("🏠 Restore to Original")
-        act_restore_orig.setToolTip("Restore files to their original source location")
-        act_restore_orig.triggered.connect(lambda: self.restore_to_original_requested.emit(self.watch))
-
         if self.dest_type == "local":
             more_menu.addSeparator()
             act_open = more_menu.addAction("📂 Open Folder")
@@ -8289,8 +8278,6 @@ class WatchCard(QFrame):
         self._act_full_backup   = act_full
         self._act_dry_run       = act_dry
         self._act_validate      = act_validate
-        self._act_restore       = act_restore
-        self._act_restore_orig  = act_restore_orig
 
         self._more_btn.setMenu(more_menu)
         status_layout.addWidget(self._more_btn)
@@ -8311,8 +8298,6 @@ class WatchCard(QFrame):
         self.dry_run_btn          = _StubBtn(act_dry)
         self.pause_btn            = _StubBtn(None)
         self.validate_btn         = _StubBtn(act_validate)
-        self.restore_btn          = _StubBtn(act_restore)
-        self.restore_original_btn = _StubBtn(act_restore_orig)
         self.open_backup_btn      = _StubBtn(None)
 
         # ── Pause/Resume and Cancel buttons (shown during backup) ─────
@@ -9202,9 +9187,7 @@ class MainWindow(QMainWindow):
             "📁  Google Drive folder picker — choose exactly where backups land\n\n"
             "⚙️  Pre/post backup script hooks per watch\n"
             "     (Settings → Edit Watch → Backup Hooks)\n\n"
-            "📄  Single-file restore — restore one file from any snapshot\n"
-            "     (History → Preview → Restore Selected File)\n\n"
-            "🕐  Backup window stop time — limit auto-backups to a time window\n"
+            "  Backup window stop time — limit auto-backups to a time window\n"
             "     (Settings → Run at times / Stop by)\n\n"
             "📤  Config export — back up your settings\n"
             "     (Settings → General → Export Config)\n\n"
@@ -9570,8 +9553,6 @@ class MainWindow(QMainWindow):
                 card.full_backup_requested.connect(self._force_full_backup)
                 card.dry_run_requested.connect(self._dry_run_watch)
                 card.validate_requested.connect(self._validate_watch)
-                card.restore_requested.connect(self._restore_watch)
-                card.restore_to_original_requested.connect(self._restore_to_original)
                 card.pause_requested.connect(self._on_pause_requested)
                 card.pause_backup_requested.connect(self._on_pause_backup_requested)
                 card.resume_backup_requested.connect(self._on_resume_backup_requested)
@@ -11461,645 +11442,6 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Validate  · Failed",
                 f"⚠  Backup validation failed\n\nWatch: {watch['name']}\nDate:  {ts}{details}")
             self._append_log(f"⚠ Validate failed: {watch['name']}")
-
-    # ── Restore ────────────────────────────────────────────────────────────────
-
-    def _pick_restore_destination(self, watch: dict) -> tuple:
-        """
-        Return (dest_path, dest_type, temp_dir_or_None) for a restore operation.
-
-        Priority:
-          1. If the global dest_type is non-local, use it (existing behaviour).
-          2. If the watch has per-watch destinations (watch["destinations"]),
-             let the user choose which remote to restore from.
-          3. Fall back to the local destination path.
-
-        Returns (dest_path, dest_type, temp_dir) where:
-          - dest_path  — local path to use for list_backups / restore_backup
-          - dest_type  — resolved type string (for display only after this call)
-          - temp_dir   — path to clean up after restore, or None if not a temp dir
-        Returns (None, None, None) if the user cancelled or download failed.
-        """
-        global_dest_type = self.cfg.get("dest_type", "local")
-
-        # ── Global non-local destination ──────────────────────────────────────
-        # "gdrive" is the canonical dest_type saved by the Settings dialog;
-        # "cloud" is kept as a legacy alias for configs saved by older versions.
-        _REMOTE_TYPES = {"sftp", "ftps", "ftp", "webdav", "https", "rclone", "cloud", "gdrive"}
-        if global_dest_type in _REMOTE_TYPES:
-            local_path = self._download_for_restore(
-                self._watch_dest(watch), global_dest_type, watch)
-            if local_path is None:
-                return None, None, None
-            return local_path["path"], global_dest_type, local_path["temp_dir"]
-
-        # ── Per-watch destinations (watch["destinations"] list) ───────────────
-        per_watch_dests = watch.get("destinations", [])
-        remote_dests = [
-            d for d in per_watch_dests
-            if d.get("dest_type", "local") in _REMOTE_TYPES
-        ]
-
-        if remote_dests:
-            # Build choice list: local first (if configured), then each remote
-            choices = []
-            local_path = self._watch_dest(watch)
-            local_accessible = bool(local_path) and Path(local_path).exists()
-            if local_accessible:
-                choices.append(f"Local  —  {local_path}")
-            for d in remote_dests:
-                dt = d.get("dest_type", "?").upper()
-                cfg_d = d.get("config", {})
-                host = cfg_d.get("host", "") or cfg_d.get("remote", "") or dt
-                choices.append(f"{dt}  —  {host}")
-
-            if len(choices) > 1:
-                from PyQt6.QtWidgets import QInputDialog
-                chosen_label, ok = QInputDialog.getItem(
-                    self, "Choose Restore Source",
-                    f"Watch \"{watch['name']}\" has multiple backup destinations.\n"
-                    "Choose which to restore from:",
-                    choices, 0, False,
-                )
-                if not ok:
-                    return None, None, None
-                chosen_idx = choices.index(chosen_label)
-                if local_accessible and chosen_idx == 0:
-                    return local_path, "local", None
-                # Adjust index if local was prepended
-                remote_idx = chosen_idx - (1 if local_accessible else 0)
-                chosen_dest = remote_dests[remote_idx]
-            elif remote_dests:
-                chosen_dest = remote_dests[0]
-            else:
-                return self._watch_dest(watch), "local", None
-
-            dt = chosen_dest.get("dest_type", "local")
-            rpath = chosen_dest.get("config", {}).get("path", self._watch_dest(watch))
-            result = self._download_for_restore(rpath, dt, watch,
-                                                 dest_cfg=chosen_dest.get("config", {}))
-            if result is None:
-                return None, None, None
-            return result["path"], dt, result["temp_dir"]
-
-        # ── Plain local destination ───────────────────────────────────────────
-        return self._watch_dest(watch), "local", None
-
-    def _download_for_restore(self, dest: str, dest_type: str, watch: dict,
-                               dest_cfg: dict = None) -> dict | None:
-        """
-        Download a remote backup store to a local temp directory.
-        Returns {"path": str, "temp_dir": str} on success, or None on failure/cancel.
-        Uses a modal progress dialog while downloading.
-        dest_cfg overrides the global cfg section when supplied (for per-watch dests).
-        """
-        import tempfile as _tmpmod
-        import shutil   as _sh
-        from PyQt6.QtWidgets import QProgressDialog
-        from PyQt6.QtCore    import Qt
-
-        label_map = {
-            "sftp": "SFTP", "ftps": "SFTP/TLS", "ftp": "FTP",
-            "webdav": "WebDAV", "https": "HTTPS",
-            "rclone": "rclone", "cloud": "Google Drive", "gdrive": "Google Drive",
-        }
-        label = label_map.get(dest_type, dest_type.upper())
-
-        temp_dir = _tmpmod.mkdtemp(prefix="backupsys_restore_")
-
-        progress = QProgressDialog(f"Downloading backup from {label}…", "Cancel", 0, 0, self)
-        progress.setWindowModality(Qt.WindowModality.WindowModal)
-        progress.setMinimumDuration(0)
-        progress.show()
-
-        def _prog(n, fname):
-            if progress.wasCanceled():
-                return
-            progress.setLabelText(f"Downloading from {label}… ({n} file(s))\n{fname}")
-            from PyQt6.QtWidgets import QApplication
-            QApplication.processEvents()
-
-        try:
-            from transport_utils import (
-                download_from_sftp, download_from_ftp,
-                download_from_webdav, download_from_https, download_from_rclone,
-            )
-
-            def _cfg(key):
-                # Use dest_cfg when explicitly supplied (even if empty);
-                # only fall back to global config when dest_cfg is None.
-                return dest_cfg if dest_cfg is not None else self.cfg.get(key, {})
-
-            if dest_type in ("sftp", "ftps"):
-                result = download_from_sftp(dest, temp_dir, _cfg("dest_sftp"), progress_cb=_prog)
-            elif dest_type == "ftp":
-                result = download_from_ftp(dest, temp_dir, _cfg("dest_ftp"), progress_cb=_prog)
-            elif dest_type == "webdav":
-                result = download_from_webdav(dest, temp_dir, _cfg("dest_webdav"), progress_cb=_prog)
-            elif dest_type == "https":
-                result = download_from_https(dest, temp_dir, _cfg("dest_https"), progress_cb=_prog)
-            elif dest_type == "rclone":
-                result = download_from_rclone(dest, temp_dir, _cfg("dest_rclone"), progress_cb=_prog)
-            elif dest_type in ("cloud", "gdrive"):
-                w_cloud = watch.get("cloud_config") or {}
-                result  = backup_engine.download_from_gdrive(w_cloud, temp_dir)
-                # gdrive uses "ok" key not "status"
-                if result.get("ok"):
-                    result["status"] = "ok"
-            else:
-                _sh.rmtree(temp_dir, ignore_errors=True)
-                from PyQt6.QtWidgets import QMessageBox
-                QMessageBox.critical(self, "Download Failed",
-                    f"Unsupported destination type: {dest_type}")
-                return None
-
-            if result.get("status") != "ok":
-                _sh.rmtree(temp_dir, ignore_errors=True)
-                from PyQt6.QtWidgets import QMessageBox
-                QMessageBox.critical(self, "Download Failed",
-                    f"Failed to download from {label}:\n{result.get('error', 'Unknown error')}")
-                return None
-
-            return {"path": temp_dir, "temp_dir": temp_dir}
-
-        except Exception as exc:
-            _sh.rmtree(temp_dir, ignore_errors=True)
-            from PyQt6.QtWidgets import QMessageBox
-            QMessageBox.critical(self, "Download Failed",
-                f"Failed to download from {label}:\n{exc}")
-            return None
-        finally:
-            progress.close()
-
-    def _restore_watch(self, watch: dict):
-        if not BACKEND_AVAILABLE:
-            return
-
-        # Sync mode: the destination IS the live copy — no restore needed.
-        if watch.get("sync_mode", False):
-            folder = self._watch_dest(watch)
-            QMessageBox.information(self, "Restore  · Sync Mode",
-                f"This watch uses sync mode.\n\n"
-                f"Your files are stored directly at:\n{folder}\n\n"
-                f"To recover a file, open that folder and copy it back manually.")
-            return
-
-        # Resolve destination — handles global remote types AND per-watch destinations.
-        dest, _resolved_type, temp_dir = self._pick_restore_destination(watch)
-        if dest is None:
-            return   # user cancelled or download failed
-        backups = backup_engine.list_backups(dest, watch["id"])
-        if not backups:
-            QMessageBox.warning(self, "Restore",
-                f"No backups found for \"{watch['name']}\".\nRun a backup first.")
-            return
-
-        # Let user pick which backup to restore
-        from PyQt6.QtWidgets import QInputDialog
-        items = []
-        for b in backups[:100]:  # show latest 100
-            ts = b.get("timestamp", "")
-            try:
-                ts = datetime.fromisoformat(ts).strftime("%b %d, %Y %H:%M")
-            except Exception:
-                pass
-            files = b.get("files_copied", 0)
-            size  = b.get("total_size_bytes", 0)
-            size_h = f"{size // 1024} KB" if size < 1024*1024 else f"{size // (1024*1024)} MB"
-            incremental = "incremental" if b.get("incremental") else "full"
-            items.append(f"{ts}   ·  {files} file(s)  {size_h}  [{incremental}]")
-
-        chosen, ok = QInputDialog.getItem(
-            self, "Restore Backup",
-            f"Select a restore point for \"{watch['name']}\":\n"
-            "(Full Chain Restore replays ALL backups up to the chosen point  · recommended for incremental setups)",
-            items, 0, False
-        )
-        if not ok:
-            return
-
-        chosen_idx    = items.index(chosen)
-        chosen_backup = backups[chosen_idx]
-        backup_dir    = chosen_backup.get("backup_dir", "")
-        chosen_id     = chosen_backup.get("backup_id", "")
-
-        # Determine if any backup in the chain is incremental
-        is_incremental = any(b.get("incremental") for b in backups[:chosen_idx + 1])
-        if is_incremental:
-            mode_reply = QMessageBox.question(
-                self, "Restore Mode",
-                "<b>Full Chain Restore (Recommended)</b><br>"
-                "Replays every backup from the oldest up to your chosen point.<br>"
-                "Gives you the exact folder state at that point in time.<br><br>"
-                "<b>Single Snapshot Restore</b><br>"
-                "Only restores files changed in the selected backup (delta only).<br>"
-                "Use this only if you know what you're doing.<br><br>"
-                "Use Full Chain Restore?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel
-            )
-            if mode_reply == QMessageBox.StandardButton.Cancel:
-                return
-            use_chain = (mode_reply == QMessageBox.StandardButton.Yes)
-        else:
-            use_chain = False
-
-        # Optionally browse backup contents before restoring
-        browse_reply = QMessageBox.question(
-            self, "Preview Backup Contents",
-            "Would you like to preview the files in this backup snapshot before restoring?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        if browse_reply == QMessageBox.StandardButton.Yes:
-            try:
-                contents = backup_engine.browse_backup_contents(backup_dir)
-                total    = contents.get("total", 0)
-
-                # ── Scrollable tree preview dialog ────────────────────────────
-                from PyQt6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QTreeWidget, QTreeWidgetItem, QLabel, QDialogButtonBox
-                from PyQt6.QtCore import Qt
-
-                dlg = QDialog(self)
-                dlg.setWindowTitle(f"Backup Preview  ·  {chosen}")
-                dlg.setMinimumSize(680, 480)
-                dlg.resize(760, 540)
-
-                vlay = QVBoxLayout(dlg)
-                vlay.addWidget(QLabel(f"<b>{total} file(s)</b> in this snapshot — scroll to see all:"))
-
-                tree = QTreeWidget()
-                tree.setHeaderLabels(["Path", "Size", "Status"])
-                tree.setColumnWidth(0, 420)
-                tree.setColumnWidth(1, 90)
-                tree.setColumnWidth(2, 80)
-                tree.setSortingEnabled(True)
-                tree.setRootIsDecorated(False)
-                tree.setAlternatingRowColors(True)
-
-                for f in contents.get("files", []):
-                    item = QTreeWidgetItem([
-                        f.get("path", ""),
-                        f.get("size_human", ""),
-                        "added/modified"
-                    ])
-                    tree.addTopLevelItem(item)
-
-                for p in contents.get("deleted", []):
-                    item = QTreeWidgetItem([p, "", "deleted"])
-                    item.setForeground(0, tree.palette().highlight())
-                    tree.addTopLevelItem(item)
-
-                vlay.addWidget(tree)
-
-                # ── Single-file restore button ─────────────────────────────
-                sfr_note = QLabel(
-                    "💡 Select a file above then click <b>Restore Selected File</b> "
-                    "to restore just that one file."
-                )
-                sfr_note.setWordWrap(True)
-                sfr_note.setStyleSheet("color:#9ca3af; font-size:11px; padding:4px 0;")
-                vlay.addWidget(sfr_note)
-
-                sfr_btn_row = QHBoxLayout()
-                sfr_btn = QPushButton("📄 Restore Selected File…")
-                sfr_btn.setObjectName("secondary")
-                sfr_btn.setToolTip("Restore only the selected file from this backup snapshot.")
-
-                def _do_single_file_restore():
-                    sel = tree.selectedItems()
-                    if not sel:
-                        QMessageBox.information(dlg, "No Selection",
-                            "Please select a file in the list first.")
-                        return
-                    rel_path = sel[0].text(0)
-                    if not rel_path or sel[0].text(2) == "deleted":
-                        QMessageBox.warning(dlg, "Invalid Selection",
-                            "The selected entry is a deleted file and cannot be restored.")
-                        return
-                    dest_dir = QFileDialog.getExistingDirectory(
-                        dlg, f"Choose folder to restore  '{rel_path}'  into"
-                    )
-                    if not dest_dir:
-                        return
-                    _enc_key = watch.get("encrypt_key") or None
-                    res = backup_engine.restore_single_file(
-                        backup_dir  = backup_dir,
-                        relative_path = rel_path,
-                        target_path = dest_dir,
-                        encrypt_key = _enc_key,
-                        overwrite   = True,
-                    )
-                    if res.get("ok"):
-                        QMessageBox.information(
-                            dlg, "File Restored",
-                            f"✔  Restored successfully\n\n"
-                            f"File: {rel_path}\n"
-                            f"Destination: {res['restored_to']}\n"
-                            f"Size: {backup_engine._human_size(res['size_bytes'])}"
-                        )
-                    else:
-                        QMessageBox.critical(
-                            dlg, "Restore Failed",
-                            f"Could not restore file:\n{res.get('error', 'Unknown error')}"
-                        )
-
-                sfr_btn.clicked.connect(_do_single_file_restore)
-                sfr_btn_row.addWidget(sfr_btn)
-                sfr_btn_row.addStretch()
-                vlay.addLayout(sfr_btn_row)
-
-                btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
-                btns.accepted.connect(dlg.accept)
-                vlay.addWidget(btns)
-                dlg.exec()
-
-            except Exception as e:
-                QMessageBox.warning(self, "Preview Error", str(e))
-
-
-        # Ask for target folder
-        target = QFileDialog.getExistingDirectory(
-            self, "Select Restore Destination Folder"
-        )
-        if not target:
-            return
-
-        # Check for restore conflicts
-        overwrite = True
-        if os.path.exists(target) and os.listdir(target):
-            from PyQt6.QtWidgets import QDialog, QVBoxLayout, QRadioButton, QLabel, QDialogButtonBox
-            dlg = QDialog(self)
-            dlg.setWindowTitle("Restore Conflict")
-            dlg.setModal(True)
-            vlay = QVBoxLayout(dlg)
-            vlay.addWidget(QLabel("The target folder is not empty. Choose how to handle conflicts:"))
-            rb1 = QRadioButton("Overwrite existing files")
-            rb1.setChecked(True)
-            rb2 = QRadioButton("Skip files that already exist")
-            rb3 = QRadioButton("Restore to new folder (add '_restored' suffix)")
-            vlay.addWidget(rb1)
-            vlay.addWidget(rb2)
-            vlay.addWidget(rb3)
-            btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-            btns.accepted.connect(dlg.accept)
-            btns.rejected.connect(dlg.reject)
-            vlay.addWidget(btns)
-            if dlg.exec() == QDialog.DialogCode.Accepted:
-                if rb1.isChecked():
-                    overwrite = True
-                elif rb2.isChecked():
-                    overwrite = False
-                elif rb3.isChecked():
-                    target = target.rstrip(os.sep) + "_restored"
-                    overwrite = True
-            else:
-                return
-
-        # Confirm
-        mode_label = "Full Chain Restore" if use_chain else "Single Snapshot Restore"
-        conflict_msg = ""
-        if overwrite:
-            conflict_msg = "Existing files with the same name will be overwritten."
-        elif not os.path.exists(target) or not os.listdir(target):
-            conflict_msg = "Existing files with the same name will be overwritten."
-        else:
-            conflict_msg = "Existing files will be skipped."
-        reply = QMessageBox.question(
-            self, "Confirm Restore",
-            f"Mode:  {mode_label}\n"
-            f"Restore to:  {target}\n\n"
-            f"{conflict_msg}\nContinue?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel
-        )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-
-        self._append_log(f"Restoring backup: {watch['name']} >{target} ({mode_label}) …")
-
-        # Disable restore button while running to prevent double-trigger
-        if watch["id"] in self._cards:
-            self._cards[watch["id"]].restore_btn.setEnabled(False)
-
-        def _on_restore_progress(step, total, label):
-            self._append_log(f"  ↳ Step {step}/{total}: {label}")
-
-        def _on_restore_done(result):
-            # Re-enable restore button
-            if watch["id"] in self._cards:
-                self._cards[watch["id"]].restore_btn.setEnabled(True)
-            if result.get("ok"):
-                steps = result.get("steps_applied")
-                extra = f"\nChain steps applied:  {steps}" if steps is not None else ""
-                QMessageBox.information(self, "Restore Complete",
-                    f"▶  Restore complete\n\n"
-                    f"Files restored:  {result.get('files_restored', 0)}\n"
-                    f"Files skipped:   {result.get('skipped', 0)}\n"
-                    f"Destination:     {target}{extra}"
-                )
-                self._append_log(
-                    f"▶ Restore complete: {watch['name']}  · "
-                    f"{result.get('files_restored', 0)} file(s) >{target}"
-                )
-            else:
-                errors = result.get("errors", [])
-                err_preview = "\n".join(errors[:5]) if errors else result.get("error", "Unknown error")
-                QMessageBox.critical(self, "Restore Failed",
-                    f"⚠  Restore failed\n\n{err_preview}")
-                self._append_log(f"⚠ Restore failed: {watch['name']}")
-            # Clean up temp dir
-            if temp_dir:
-                import shutil
-                try:
-                    shutil.rmtree(temp_dir)
-                except Exception:
-                    pass
-
-        if use_chain:
-            kwargs = dict(
-                destination=dest,
-                watch_id=watch["id"],
-                target_path=target,
-                up_to_backup_id=chosen_id,
-                encrypt_key=watch.get("encrypt_key") or None,
-                overwrite=overwrite,
-            )
-            worker = RestoreWorker("chain", kwargs, parent=self)
-        else:
-            kwargs = dict(
-                backup_dir=backup_dir,
-                target_path=target,
-                encrypt_key=watch.get("encrypt_key") or None,
-                overwrite=overwrite,
-            )
-            worker = RestoreWorker("single", kwargs, parent=self)
-
-        worker.progress.connect(_on_restore_progress)
-        worker.finished.connect(_on_restore_done)
-        worker.finished.connect(worker.deleteLater)
-        worker.start()
-
-    def _restore_to_original(self, watch: dict):
-        if not BACKEND_AVAILABLE:
-            return
-
-        # Sync mode: the destination IS the live copy — no restore needed.
-        if watch.get("sync_mode", False):
-            folder = self._watch_dest(watch)
-            QMessageBox.information(self, "Restore  · Sync Mode",
-                f"This watch uses sync mode.\n\n"
-                f"Your files are stored directly at:\n{folder}\n\n"
-                f"To recover a file, open that folder and copy it back manually.")
-            return
-
-        # Resolve destination — handles global remote types AND per-watch destinations.
-        dest, _resolved_type, temp_dir = self._pick_restore_destination(watch)
-        if dest is None:
-            return   # user cancelled or download failed
-
-        backups = backup_engine.list_backups(dest, watch["id"])
-        if not backups:
-            QMessageBox.warning(self, "Restore",
-                f"No backups found for \"{watch['name']}\".\nRun a backup first.")
-            return
-
-        # Let user pick which backup to restore
-        from PyQt6.QtWidgets import QInputDialog
-        items = []
-        for b in backups[:100]:  # show latest 100
-            ts = b.get("timestamp", "")
-            try:
-                ts = datetime.fromisoformat(ts).strftime("%b %d, %Y %H:%M")
-            except Exception:
-                pass
-            files = b.get("files_copied", 0)
-            size  = b.get("total_size_bytes", 0)
-            size_h = f"{size // 1024} KB" if size < 1024*1024 else f"{size // (1024*1024)} MB"
-            incremental = "incremental" if b.get("incremental") else "full"
-            items.append(f"{ts}   ·  {files} file(s)  {size_h}  [{incremental}]")
-
-        chosen, ok = QInputDialog.getItem(
-            self, "Restore to Original Location",
-            f"Select a restore point for \"{watch['name']}\":\n"
-            "(Full Chain Restore replays ALL backups up to the chosen point  · recommended for incremental setups)",
-            items, 0, False
-        )
-        if not ok:
-            return
-
-        chosen_idx    = items.index(chosen)
-        chosen_backup = backups[chosen_idx]
-        backup_dir    = chosen_backup.get("backup_dir", "")
-        chosen_id     = chosen_backup.get("backup_id", "")
-
-        # Load manifest to get source_path
-        manifest_path = os.path.join(backup_dir, "MANIFEST.json")
-        try:
-            with open(manifest_path, 'r') as f:
-                manifest = json.load(f)
-            source_path = manifest.get("source")
-            if not source_path:
-                QMessageBox.warning(self, "Restore Failed",
-                    "Original location not recorded in this backup. Use the Restore… button to choose a target folder manually.")
-                return
-        except Exception as e:
-            QMessageBox.warning(self, "Restore Failed",
-                f"Could not read backup manifest: {e}")
-            return
-
-        # Confirm
-        reply = QMessageBox.question(
-            self, "Confirm Restore to Original Location",
-            f"This will restore files to their original location:\n{source_path}\n\n"
-            f"Existing files may be overwritten.\nContinue?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel
-        )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-
-        # Determine if any backup in the chain is incremental
-        is_incremental = any(b.get("incremental") for b in backups[:chosen_idx + 1])
-        if is_incremental:
-            mode_reply = QMessageBox.question(
-                self, "Restore Mode",
-                "<b>Full Chain Restore (Recommended)</b><br>"
-                "Replays every backup from the oldest up to your chosen point.<br>"
-                "Gives you the exact folder state at that point in time.<br><br>"
-                "<b>Single Snapshot Restore</b><br>"
-                "Only restores files changed in the selected backup (delta only).<br>"
-                "Use this only if you know what you're doing.<br><br>"
-                "Use Full Chain Restore?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel
-            )
-            if mode_reply == QMessageBox.StandardButton.Cancel:
-                return
-            use_chain = (mode_reply == QMessageBox.StandardButton.Yes)
-        else:
-            use_chain = False
-
-        self._append_log(f"Restoring to original location: {watch['name']} >{source_path} ({'Full Chain' if use_chain else 'Single Snapshot'}) …")
-
-        # Disable restore button while running to prevent double-trigger
-        if watch["id"] in self._cards:
-            self._cards[watch["id"]].restore_btn.setEnabled(False)
-            self._cards[watch["id"]].restore_original_btn.setEnabled(False)
-
-        def _on_restore_progress(step, total, label):
-            self._append_log(f"  ↳ Step {step}/{total}: {label}")
-
-        def _on_restore_done(result):
-            # Re-enable restore buttons
-            if watch["id"] in self._cards:
-                self._cards[watch["id"]].restore_btn.setEnabled(True)
-                self._cards[watch["id"]].restore_original_btn.setEnabled(True)
-            if result.get("ok"):
-                steps = result.get("steps_applied")
-                extra = f"\nChain steps applied:  {steps}" if steps is not None else ""
-                QMessageBox.information(self, "Restore Complete",
-                    f"▶  Restore complete\n\n"
-                    f"Files restored:  {result.get('files_restored', 0)}\n"
-                    f"Files skipped:   {result.get('skipped', 0)}\n"
-                    f"Destination:     {source_path}{extra}"
-                )
-                self._append_log(
-                    f"▶ Restore complete: {watch['name']}  · "
-                    f"{result.get('files_restored', 0)} file(s) >{source_path}"
-                )
-            else:
-                errors = result.get("errors", [])
-                err_preview = "\n".join(errors[:5]) if errors else result.get("error", "Unknown error")
-                QMessageBox.critical(self, "Restore Failed",
-                    f"⚠  Restore failed\n\n{err_preview}")
-                self._append_log(f"⚠ Restore failed: {watch['name']}")
-            # Clean up temp dir
-            if temp_dir:
-                import shutil
-                try:
-                    shutil.rmtree(temp_dir)
-                except Exception:
-                    pass
-
-        if use_chain:
-            kwargs = dict(
-                destination=dest,
-                watch_id=watch["id"],
-                target_path=source_path,
-                up_to_backup_id=chosen_id,
-                encrypt_key=watch.get("encrypt_key") or None,
-                overwrite=True,
-            )
-            worker = RestoreWorker("chain", kwargs, parent=self)
-        else:
-            kwargs = dict(
-                backup_dir=backup_dir,
-                target_path=source_path,
-                encrypt_key=watch.get("encrypt_key") or None,
-                overwrite=True,
-            )
-            worker = RestoreWorker("single", kwargs, parent=self)
-
-        worker.progress.connect(_on_restore_progress)
-        worker.finished.connect(_on_restore_done)
-        worker.finished.connect(worker.deleteLater)
-        worker.start()
 
     # ── Admin ──────────────────────────────────────────────────────────────────
 

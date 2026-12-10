@@ -471,7 +471,7 @@ def load() -> dict:
                         _config_cache["mtime"] = 0.0
                     print(
                         f"[config_manager] Recovered config from auto-backup #{_n} "
-                        f"({_bak.name}) — your watches and settings have been restored.",
+                        f"({_bak.name}) — your watches and settings were recovered.",
                         file=sys.stderr,
                     )
                     return load()   # re-run with restored file so all merge/migration runs normally

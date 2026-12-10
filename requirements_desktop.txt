@@ -14,13 +14,6 @@ PyQt6>=6.6.0,<7.0
 paramiko>=3.0.0,<4.0
 
 
-# --- WebDAV / Nextcloud / ownCloud destination support -----------------------
-# webdavclient3 is required for full Nextcloud / ownCloud compatibility
-# (chunked uploads, lock handling, edge-case auth flows).
-# transport_utils.py falls back to the built-in urllib client if it is absent,
-# but webdavclient3 is strongly recommended and installed by default.
-webdavclient3>=3.14.6,<4.0
-
 # --- Secure credential storage (recommended) ---------------------------------
 # Stores SFTP / FTP / SMTP passwords in the OS keyring instead of
 # plaintext in config.json.  Falls back gracefully if not installed.

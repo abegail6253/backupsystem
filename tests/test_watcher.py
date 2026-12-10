@@ -57,14 +57,16 @@ class TestPendingBuffer(unittest.TestCase):
 
     @unittest.skipUnless(watcher.WATCHDOG_AVAILABLE, "watchdog not installed")
     def test_duplicate_path_replaced(self):
-        """A second event for the same path replaces the first."""
+        """A second event for the same path replaces the first (one row per
+        path).  created -> modified keeps "added": the file is still NEW since
+        the last backup (see test_handlers_review_2026_11_04.py)."""
         h = watcher._Handler("w_test2")
         self._inject(h, "created",  "/watch/file.txt")
         self._inject(h, "modified", "/watch/file.txt")
         with watcher._lock:
             entries = watcher._pending.get("w_test2", [])
         self.assertEqual(len(entries), 1)
-        self.assertEqual(entries[0]["type"], "modified")
+        self.assertEqual(entries[0]["type"], "added")
 
     @unittest.skipUnless(watcher.WATCHDOG_AVAILABLE, "watchdog not installed")
     def test_directory_events_ignored(self):
@@ -168,6 +170,76 @@ class TestExcludePatterns(unittest.TestCase):
 
 # ─── on_change callback tests ─────────────────────────────────────────────────
 
+class TestRenameAndSuppressionRegressions(unittest.TestCase):
+    """Regression tests for handlers/rename_handler.py and handlers/base.py."""
+
+    def setUp(self):
+        with watcher._lock:
+            watcher._pending.clear()
+        self._old_supp = watcher._history_persist_suppressor
+
+    def tearDown(self):
+        watcher._history_persist_suppressor = self._old_supp
+
+    def _moved(self, handler, src, dest):
+        ev = MagicMock()
+        ev.is_directory = False
+        ev.src_path = src
+        ev.dest_path = dest
+        handler.on_moved(ev)
+
+    @unittest.skipUnless(watcher.WATCHDOG_AVAILABLE, "watchdog not installed")
+    def test_atomic_save_tmp_to_real_name_is_recorded(self):
+        """file.tmp -> report.docx (atomic save) must not be dropped."""
+        h = watcher._Handler("w_atomic", exclude_patterns=["*.tmp"])
+        self._moved(h, "/watch/report.tmp", "/watch/report.docx")
+        with watcher._lock:
+            entries = watcher._pending.get("w_atomic", [])
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["type"], "modified")
+        self.assertEqual(entries[0]["path"], "/watch/report.docx")
+
+    @unittest.skipUnless(watcher.WATCHDOG_AVAILABLE, "watchdog not installed")
+    def test_single_file_watch_atomic_save_is_recorded(self):
+        """Single-file watch ('!name' include marker): temp -> target is a save."""
+        h = watcher._Handler("w_single", exclude_patterns=["!notes.txt"])
+        self._moved(h, "/watch/.notes.txt.swp", "/watch/notes.txt")
+        with watcher._lock:
+            entries = watcher._pending.get("w_single", [])
+        self.assertEqual([e["path"] for e in entries], ["/watch/notes.txt"])
+
+    @unittest.skipUnless(watcher.WATCHDOG_AVAILABLE, "watchdog not installed")
+    def test_both_names_excluded_is_ignored(self):
+        h = watcher._Handler("w_both", exclude_patterns=["*.tmp"])
+        self._moved(h, "/watch/a.tmp", "/watch/b.tmp")
+        with watcher._lock:
+            self.assertEqual(watcher._pending.get("w_both", []), [])
+
+    @unittest.skipUnless(watcher.WATCHDOG_AVAILABLE, "watchdog not installed")
+    def test_rename_into_excluded_still_recorded_as_deleted(self):
+        h = watcher._Handler("w_toexcl", exclude_patterns=["*.tmp"])
+        self._moved(h, "/watch/file.txt", "/watch/file.tmp")
+        with watcher._lock:
+            entries = watcher._pending.get("w_toexcl", [])
+        self.assertEqual(entries[0]["type"], "deleted")
+        self.assertEqual(entries[0]["path"], "/watch/file.txt")
+
+    @unittest.skipUnless(watcher.WATCHDOG_AVAILABLE, "watchdog not installed")
+    def test_suppressed_event_skips_size_stat_and_smb_snapshot(self):
+        """A suppressed event must be dropped BEFORE the slow stat/SMB work."""
+        watcher._history_persist_suppressor = lambda wid, et, p: True
+        h = watcher._Handler("w_supp")
+        ev = MagicMock()
+        ev.is_directory = False
+        ev.src_path = "//host/share/file.txt"
+        with patch.object(watcher, "_safe_size") as size_mock, \
+             patch.dict(sys.modules, {"win32net": MagicMock()}) as _:
+            h.on_created(ev)
+            size_mock.assert_not_called()
+        with watcher._lock:
+            self.assertEqual(watcher._pending.get("w_supp", []), [])
+
+
 class TestOnChangeCallback(unittest.TestCase):
 
     @unittest.skipUnless(watcher.WATCHDOG_AVAILABLE, "watchdog not installed")
@@ -261,7 +333,7 @@ class TestWatcherManager(unittest.TestCase):
             mgr = watcher.WatcherManager()
             started_ids = []
 
-            def _fake_start_unc(watch_id, path, on_change, exclude_patterns=None):
+            def _fake_start_unc(watch_id, path, on_change, exclude_patterns=None, **_kw):
                 # Mimic the real _start_unc_notify's registration key.
                 started_ids.append(watch_id)
                 key = watch_id + "__unc_notify"
@@ -315,3 +387,30 @@ class TestWatchdogUnavailable(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHandlerExclusion(unittest.TestCase):
+    """Regression tests for handlers/base.py::_is_excluded."""
+
+    def _h(self, patterns, root=None):
+        from handlers.base import BaseEventHandler
+        return BaseEventHandler("w", None, patterns, None, root)
+
+    def test_parent_folder_named_like_pattern_does_not_silence_watch(self):
+        h = self._h(["logs", "build"], root="/data/logs/proj")
+        self.assertFalse(h._is_excluded("/data/logs/proj/a.txt"))
+        self.assertTrue(h._is_excluded("/data/logs/proj/build/a.txt"))
+
+    def test_single_file_watch_ignores_same_name_in_subfolder(self):
+        h = self._h(["!report.xlsx"], root="/d")
+        self.assertFalse(h._is_excluded("/d/report.xlsx"))
+        self.assertTrue(h._is_excluded("/d/sub/report.xlsx"))
+        self.assertTrue(h._is_excluded("/d/other.xlsx"))
+
+    def test_single_file_watch_case_insensitive_on_windows(self):
+        import os
+        h = self._h(["!Report.xlsx"], root="/d")
+        if os.name == "nt":
+            self.assertFalse(h._is_excluded("/d/report.xlsx"))
+        else:
+            self.assertTrue(h._is_excluded("/d/report.xlsx"))

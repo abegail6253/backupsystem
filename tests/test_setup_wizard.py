@@ -104,6 +104,33 @@ class TestInstallPackages(unittest.TestCase):
                     self.fail("install_packages() exited on a successful pip run")
 
 
+class TestInstallPackagesVenvAndVersion(unittest.TestCase):
+
+    def _run(self, in_venv):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            (td / "requirements_desktop.txt").write_text("PyQt6\n")
+            ok = MagicMock(); ok.returncode = 0
+            base = "/base" if in_venv else sys.prefix
+            with _wizard_in(td), \
+                 patch("sys.base_prefix", base), \
+                 patch("subprocess.run", return_value=ok) as run, \
+                 patch("setup_wizard.OK"), patch("setup_wizard.HDR"), patch("setup_wizard.INF"):
+                setup_wizard.install_packages()
+            return run.call_args[0][0]
+
+    def test_user_flag_only_outside_a_venv(self):
+        self.assertNotIn("--user", self._run(in_venv=True))
+        self.assertIn("--user", self._run(in_venv=False))
+
+    def test_python_below_3_11_is_rejected(self):
+        with patch("sys.version_info", (3, 10, 0, "final", 0)), \
+             patch("setup_wizard.ERR"), patch("setup_wizard.HDR"):
+            with self.assertRaises(SystemExit):
+                setup_wizard.check_python()
+
+
 # ─── create_env ───────────────────────────────────────────────────────────────
 
 class TestCreateEnv(unittest.TestCase):
@@ -228,8 +255,8 @@ class TestVerifyInstall(unittest.TestCase):
         original_import = __builtins__.__import__ if hasattr(__builtins__, "__import__") else __import__
 
         def _fail_pyqt(name, *args, **kwargs):
-            if name == "PyQt5":
-                raise ImportError("No module named PyQt5")
+            if name == "PyQt6":
+                raise ImportError("No module named PyQt6")
             return original_import(name, *args, **kwargs)
 
         with patch("builtins.__import__", side_effect=_fail_pyqt), \

@@ -169,6 +169,9 @@ class TestFixPath:
         r = be._fix_path("\\\\server\\share")
         assert r.startswith("\\\\") or r.startswith("//")
     def test_unix_path_unchanged(self): assert "home" in be._fix_path("/home/user")
+    def test_git_bash_drive_root_keeps_colon(self):
+        assert be._fix_path("/c") == "C:\\"
+        assert be._fix_path("/c/") == "C:\\"
 
 # ─── BackupThrottler ──────────────────────────────────────────────────────────
 class TestThrottler:

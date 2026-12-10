@@ -76,7 +76,125 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 
+def _safe_url(url: str) -> str:
+    """URL for log output with the secret parts removed.
+
+    Webhook URLs (Slack / Discord / n8n ...) and ntfy topics carry the secret in
+    the path or query, and the log file is routinely attached to bug reports.
+    Only scheme and host are kept.
+    """
+    try:
+        from urllib.parse import urlsplit
+        u = urlsplit(str(url))
+        if u.scheme and u.hostname:
+            return f"{u.scheme}://{u.hostname}/…"
+    except Exception:
+        pass
+    return "<url>"
+
+
+def _ts(result: dict) -> str:
+    """``YYYY-MM-DD HH:MM:SS`` from a result dict; tolerates a missing/None timestamp."""
+    return str(result.get("timestamp") or "")[:19].replace("T", " ")
+
+
+def _secs(result: dict) -> float:
+    """duration_s as a float; tolerates a missing/None/non-numeric value."""
+    try:
+        return float(result.get("duration_s") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _num(value, default: float = 0.0) -> float:
+    """``value`` as a finite float; None / "" / text / NaN / bool -> *default*."""
+    if isinstance(value, bool):
+        return default
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    return f if f == f and f not in (float("inf"), float("-inf")) else default
+
+
+def _txt(value, default: str = "") -> str:
+    """``str(value)``, but None / "" -> *default* (so None never prints as "None")."""
+    return default if value is None or value == "" else str(value)
+
+
+def _as_list(value) -> list:
+    """*value* if it is a list/tuple, else [] (a None ``failed_files`` is common)."""
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def outcome_of(result: dict) -> str:
+    """Collapse a backup result's status to "success" | "cancelled" | "failed".
+
+    "partial_failure", "failed", "error", a missing status, ... are all
+    "failed": something went wrong and the user should hear about it.
+    """
+    status = str((result or {}).get("status") or "").strip().lower()
+    if status == "success":
+        return "success"
+    if status in ("cancelled", "canceled"):
+        return "cancelled"
+    return "failed"
+
+
+def should_notify(channel_cfg: dict, result_or_status) -> bool:
+    """Single place that decides whether a channel sends for a given outcome.
+
+    * success   -> ``notify_on_success``  (default False)
+    * failed    -> ``notify_on_failure``  (default True)
+    * cancelled -> ``notify_on_cancel``   (default False)
+
+    A user pressing Cancel is not a failure and must not page them as one;
+    previously every dispatcher treated "not success" as "failure", so a
+    cancelled run fired the failure alert.
+    """
+    outcome = (outcome_of(result_or_status) if isinstance(result_or_status, dict)
+               else outcome_of({"status": result_or_status}))
+    cfg = channel_cfg or {}
+    if outcome == "success":
+        return bool(cfg.get("notify_on_success", False))
+    if outcome == "cancelled":
+        return bool(cfg.get("notify_on_cancel", False))
+    return bool(cfg.get("notify_on_failure", True))
+
+
 # ─── Email ────────────────────────────────────────────────────────────────────
+
+_INSECURE_AUTH_ERROR = (
+    "The mail server does not offer STARTTLS, so the password was NOT sent "
+    "(it would travel unencrypted). Use port 587 (STARTTLS) or port 465 "
+    "(SSL/TLS), or tick \"Allow unencrypted login\" if this is a trusted "
+    "internal mail relay."
+)
+
+
+def _is_loopback_host(host: str) -> bool:
+    """True for a mail server on this very machine (nothing can sniff that)."""
+    h = (host or "").strip().strip("[]").lower()
+    if h in ("localhost", "::1"):
+        return True
+    parts = h.split(".")
+    return len(parts) == 4 and parts[0] == "127" and all(p.isdigit() for p in parts)
+
+
+def may_send_password(tls_active: bool, host: str, email_config: dict) -> bool:
+    """Whether SMTP credentials may be sent on this connection.
+
+    They may when the channel is encrypted (SSL/TLS or a completed STARTTLS),
+    when the server is this machine, or when the user explicitly allowed
+    unencrypted login (``smtp_allow_insecure_auth``).  Logging in on a
+    connection where STARTTLS was not available - which is also what an
+    attacker who strips the STARTTLS offer produces - handed the mailbox
+    password to anyone on the network path.
+    """
+    return bool(tls_active
+                or _is_loopback_host(host)
+                or email_config.get("smtp_allow_insecure_auth", False) is True)
+
 
 def send_email_notification(
     email_config: dict,
@@ -94,17 +212,25 @@ def send_email_notification(
 
     Returns { ok: bool, error: str | None }.
     """
-    host     = email_config.get("smtp_host", "").strip()
-    port     = int(email_config.get("smtp_port", 587))
+    host     = (email_config.get("smtp_host") or "").strip()
+    try:
+        port = int(email_config.get("smtp_port") or 587)   # "" / None -> default
+    except (TypeError, ValueError):
+        return {"ok": False, "error": f"Invalid SMTP port: {email_config.get('smtp_port')!r}"}
     use_ssl  = bool(email_config.get("smtp_use_ssl", False))
-    username = email_config.get("username", "").strip()
+    username = (email_config.get("username") or "").strip()
     password = email_config.get("password", "")
-    from_addr = email_config.get("from_addr", username).strip() or username
-    to_addr   = email_config.get("to_addr", "").strip()
+    from_addr = (email_config.get("from_addr") or username).strip() or username
+    to_addr   = (email_config.get("to_addr") or "").strip()
+    # "a@x.com, b@x.com" / "a@x.com; b@x.com": sendmail() needs one entry per
+    # recipient; passing the whole string as a single address made the server
+    # reject the message for every recipient.
+    from email.utils import getaddresses
+    recipients = [a for _n, a in getaddresses([to_addr.replace(";", ",")]) if a]
 
     if not host:
         return {"ok": False, "error": "SMTP host not configured"}
-    if not to_addr:
+    if not to_addr or not recipients:
         return {"ok": False, "error": "Recipient email (to_addr) not configured"}
     if not from_addr:
         return {"ok": False, "error": "Sender email (from_addr / username) not configured"}
@@ -120,7 +246,7 @@ def send_email_notification(
 
     msg["Subject"] = subject
     msg["From"]    = from_addr
-    msg["To"]      = to_addr
+    msg["To"]      = ", ".join(recipients)
 
     try:
         if use_ssl:
@@ -129,19 +255,24 @@ def send_email_notification(
             with smtplib.SMTP_SSL(host, port, context=context, timeout=30) as server:
                 if username and password:
                     server.login(username, password)
-                server.sendmail(from_addr, [to_addr], msg.as_string())
+                server.sendmail(from_addr, recipients, msg.as_string())
         else:
             # STARTTLS (port 587) or plain (port 25)
             with smtplib.SMTP(host, port, timeout=30) as server:
                 server.ehlo()
                 # Upgrade to TLS if server supports it
+                tls_active = False
                 if server.has_extn("STARTTLS"):
                     context = ssl.create_default_context()
                     server.starttls(context=context)
                     server.ehlo()
+                    tls_active = True
                 if username and password:
+                    if not may_send_password(tls_active, host, email_config):
+                        logger.warning(f"[email] {_INSECURE_AUTH_ERROR} (host={host!r})")
+                        return {"ok": False, "error": _INSECURE_AUTH_ERROR}
                     server.login(username, password)
-                server.sendmail(from_addr, [to_addr], msg.as_string())
+                server.sendmail(from_addr, recipients, msg.as_string())
 
         logger.info(f"[email] Notification sent to {to_addr}: {subject}")
         return {"ok": True, "error": None}
@@ -171,42 +302,59 @@ def build_backup_email(result: dict) -> tuple:
     """
     Build a (subject, plain_text_body) tuple from a backup result dict.
     Returns concise, human-readable content suitable for any email client.
-    """
-    status     = result.get("status", "unknown").upper()
-    watch_name = result.get("watch_name", "Unknown Watch")
-    timestamp  = result.get("timestamp", "")[:19].replace("T", " ")
-    error      = result.get("error", "")
 
-    if status == "SUCCESS":
+    Tolerates missing / None fields (status, compression_ratio, files_copied,
+    failed_files, cloud_upload ...).  The outcome comes from outcome_of(), the
+    same function should_notify() uses, so "Success" / "canceled" are classified
+    identically by the gate and by the message.
+    """
+    result     = result or {}
+    outcome    = outcome_of(result)
+    status     = {"success": "SUCCESS", "cancelled": "CANCELLED"}.get(outcome) or (
+        _txt(result.get("status"), "unknown").strip().upper() or "UNKNOWN")
+    watch_name = _txt(result.get("watch_name"), "Unknown Watch")
+    timestamp  = _ts(result)
+    error      = _txt(result.get("error"))
+    backup_id  = _txt(result.get("backup_id"), "N/A")
+
+    if outcome == "success":
         icon    = "✅"
         summary = (
             f"Backup completed successfully.\n\n"
             f"  Watch:         {watch_name}\n"
             f"  Time:          {timestamp}\n"
-            f"  Files copied:  {result.get('files_copied', 0)}\n"
-            f"  Size:          {result.get('total_size', '0 B')}\n"
-            f"  Duration:      {result.get('duration_s', 0):.1f}s\n"
-            f"  Backup ID:     {result.get('backup_id', 'N/A')}\n"
+            f"  Files copied:  {_txt(result.get('files_copied'), '0')}\n"
+            f"  Size:          {_txt(result.get('total_size'), '0 B')}\n"
+            f"  Duration:      {_secs(result):.1f}s\n"
+            f"  Backup ID:     {backup_id}\n"
         )
-        if result.get("compression_ratio", 0) > 0:
-            summary += f"  Compression:   {result['compression_ratio']}% saved\n"
-        if result.get("cloud_upload"):
-            cu = result["cloud_upload"]
-            summary += f"  Cloud upload:  {'✅ OK' if cu.get('ok') else '⚠ ' + cu.get('error', 'failed')}\n"
-        failed = result.get("failed_files", [])
+        ratio = _num(result.get("compression_ratio"))
+        if ratio > 0:
+            summary += f"  Compression:   {ratio:g}% saved\n"
+        cu = result.get("cloud_upload")
+        if cu:
+            if isinstance(cu, dict):
+                cu_text = "✅ OK" if cu.get("ok") else "⚠ " + _txt(cu.get("error"), "failed")
+            else:
+                cu_text = _txt(cu)
+            summary += f"  Cloud upload:  {cu_text}\n"
+        failed = _as_list(result.get("failed_files"))
         if failed:
             summary += f"\n⚠ {len(failed)} file(s) could not be copied:\n"
             for ff in failed[:10]:
-                summary += f"  - {ff.get('path', '?')}: {ff.get('reason', '?')}\n"
+                if isinstance(ff, dict):
+                    summary += f"  - {_txt(ff.get('path'), '?')}: {_txt(ff.get('reason'), '?')}\n"
+                else:
+                    summary += f"  - {_txt(ff, '?')}\n"
             if len(failed) > 10:
                 summary += f"  … and {len(failed) - 10} more\n"
-    elif status == "CANCELLED":
+    elif outcome == "cancelled":
         icon    = "⏹"
         summary = (
             f"Backup was cancelled by the user.\n\n"
             f"  Watch:    {watch_name}\n"
             f"  Time:     {timestamp}\n"
-            f"  Backup ID: {result.get('backup_id', 'N/A')}\n"
+            f"  Backup ID: {backup_id}\n"
         )
     else:
         icon    = "❌"
@@ -215,7 +363,7 @@ def build_backup_email(result: dict) -> tuple:
             f"  Watch:     {watch_name}\n"
             f"  Time:      {timestamp}\n"
             f"  Error:     {error or 'Unknown error'}\n"
-            f"  Backup ID: {result.get('backup_id', 'N/A')}\n"
+            f"  Backup ID: {backup_id}\n"
         )
 
     subject = f"{icon} BackupSys — {status}: {watch_name} ({timestamp})"
@@ -241,6 +389,9 @@ def send_webhook_notification(url: str, payload: dict) -> dict:
 
     if not url or not url.strip():
         return {"ok": False, "status": None, "error": "Webhook URL is empty"}
+    # A URL pasted with surrounding whitespace made urllib reject it
+    # ("unknown url type"), although the emptiness check above had passed.
+    url = url.strip()
 
     try:
         data = _json.dumps(payload, default=str).encode("utf-8")
@@ -253,23 +404,23 @@ def send_webhook_notification(url: str, payload: dict) -> dict:
         with urllib.request.urlopen(req, timeout=15) as resp:
             status = resp.status
             if 200 <= status < 300:
-                logger.info(f"[webhook] POST → {url}  ({status})")
+                logger.info(f"[webhook] POST → {_safe_url(url)}  ({status})")
                 return {"ok": True, "status": status, "error": None}
             else:
                 err = f"HTTP {status}"
-                logger.warning(f"[webhook] POST → {url} returned {err}")
+                logger.warning(f"[webhook] POST → {_safe_url(url)} returned {err}")
                 return {"ok": False, "status": status, "error": err}
 
     except urllib.error.HTTPError as e:
         err = f"HTTP {e.code}: {e.reason}"
-        logger.warning(f"[webhook] {err} for {url}")
+        logger.warning(f"[webhook] {err} for {_safe_url(url)}")
         return {"ok": False, "status": e.code, "error": err}
     except urllib.error.URLError as e:
         err = f"URL error: {e.reason}"
-        logger.warning(f"[webhook] {err} for {url}")
+        logger.warning(f"[webhook] {err} for {_safe_url(url)}")
         return {"ok": False, "status": None, "error": err}
     except Exception as e:
-        logger.warning(f"[webhook] Unexpected error for {url}: {e}")
+        logger.warning(f"[webhook] Unexpected error for {_safe_url(url)}: {str(e).replace(str(url), _safe_url(url))}")
         return {"ok": False, "status": None, "error": str(e)}
 
 
@@ -338,7 +489,9 @@ def send_ntfy_notification(ntfy_config: dict, title: str, message: str,
     import urllib.request
     import urllib.error
 
-    server = ntfy_config.get("server", "https://ntfy.sh").rstrip("/")
+    # A blank server field (saved as "") used to give the URL "/<topic>", which
+    # urllib rejects; fall back to the public server like an absent key does.
+    server = (ntfy_config.get("server") or "https://ntfy.sh").strip().rstrip("/")
     topic  = (ntfy_config.get("topic") or "").strip()
     token  = (ntfy_config.get("token") or "").strip()
 
@@ -363,21 +516,21 @@ def send_ntfy_notification(ntfy_config: dict, title: str, message: str,
         with urllib.request.urlopen(req, timeout=15) as resp:
             status = resp.status
             if 200 <= status < 300:
-                logger.info(f"[ntfy] Notification sent → {url}  ({status})")
+                logger.info(f"[ntfy] Notification sent → {_safe_url(url)}  ({status})")
                 return {"ok": True, "status": status, "error": None}
             err = f"HTTP {status}"
-            logger.warning(f"[ntfy] POST → {url} returned {err}")
+            logger.warning(f"[ntfy] POST → {_safe_url(url)} returned {err}")
             return {"ok": False, "status": status, "error": err}
     except urllib.error.HTTPError as e:
         err = f"HTTP {e.code}: {e.reason}"
-        logger.warning(f"[ntfy] {err} for {url}")
+        logger.warning(f"[ntfy] {err} for {_safe_url(url)}")
         return {"ok": False, "status": e.code, "error": err}
     except urllib.error.URLError as e:
         err = f"URL error: {e.reason}"
-        logger.warning(f"[ntfy] {err} for {url}")
+        logger.warning(f"[ntfy] {err} for {_safe_url(url)}")
         return {"ok": False, "status": None, "error": err}
     except Exception as e:
-        logger.warning(f"[ntfy] Unexpected error for {url}: {e}")
+        logger.warning(f"[ntfy] Unexpected error for {_safe_url(url)}: {str(e).replace(url, _safe_url(url))}")
         return {"ok": False, "status": None, "error": str(e)}
 
 
@@ -386,21 +539,22 @@ def build_ntfy_notification(result: dict) -> tuple:
     Build (title, message, priority, tags) for an ntfy push from a backup result.
     Returns values suitable for send_ntfy_notification().
     """
-    status     = result.get("status", "unknown")
-    watch_name = result.get("watch_name", "Unknown Watch")
-    timestamp  = result.get("timestamp", "")[:19].replace("T", " ")
+    result     = result or {}
+    outcome    = outcome_of(result)
+    watch_name = _txt(result.get("watch_name"), "Unknown Watch")
+    timestamp  = _ts(result)
 
-    if status == "success":
+    if outcome == "success":
         title    = f"✅ Backup OK: {watch_name}"
         message  = (
-            f"Files: {result.get('files_copied', 0)}  ·  "
-            f"Size: {result.get('total_size', '0 B')}  ·  "
-            f"Duration: {result.get('duration_s', 0):.1f}s\n"
+            f"Files: {_txt(result.get('files_copied'), '0')}  ·  "
+            f"Size: {_txt(result.get('total_size'), '0 B')}  ·  "
+            f"Duration: {_secs(result):.1f}s\n"
             f"Time: {timestamp}"
         )
         priority = "default"
         tags     = ["white_check_mark", "floppy_disk"]
-    elif status == "cancelled":
+    elif outcome == "cancelled":
         title    = f"⏹ Backup cancelled: {watch_name}"
         message  = f"Backup was cancelled by the user.\nTime: {timestamp}"
         priority = "low"
@@ -425,12 +579,7 @@ def dispatch_ntfy(cfg: dict, result: dict):
     if not nc.get("enabled", False):
         return
 
-    success = result.get("status") == "success"
-    should_notify = (
-        (success     and nc.get("notify_on_success", False)) or
-        (not success and nc.get("notify_on_failure", True))
-    )
-    if not should_notify:
+    if not should_notify(nc, result):
         return
 
     title, message, priority, tags = build_ntfy_notification(result)
@@ -440,7 +589,7 @@ def dispatch_ntfy(cfg: dict, result: dict):
     # only overrides success/cancelled notifications.  Previously the unconditional
     # override below demoted failure alerts to the configured priority (default
     # "default"), silently breaking the README's guarantee.
-    if result.get("status") in ("success", "cancelled"):
+    if outcome_of(result) != "failed":
         priority = nc.get("priority", priority)
     result_r = send_ntfy_notification(nc, title, message, priority=priority, tags=tags)
     if not result_r["ok"]:
@@ -531,8 +680,9 @@ def send_telegram_notification(telegram_config: dict, text: str) -> dict:
         logger.warning(f"[telegram] {err}")
         return {"ok": False, "status": None, "error": err}
     except Exception as e:
-        logger.warning(f"[telegram] Unexpected error: {e}")
-        return {"ok": False, "status": None, "error": str(e)}
+        _msg = str(e).replace(token, "<token>")
+        logger.warning(f"[telegram] Unexpected error: {_msg}")
+        return {"ok": False, "status": None, "error": _msg}
 
 
 def build_telegram_message(result: dict) -> str:
@@ -540,9 +690,10 @@ def build_telegram_message(result: dict) -> str:
     Build an HTML-formatted Telegram message from a backup result dict.
     Returns a single string suitable for send_telegram_notification().
     """
-    status     = result.get("status", "unknown")
-    watch_name = result.get("watch_name", "Unknown Watch")
-    timestamp  = result.get("timestamp", "")[:19].replace("T", " ")
+    result     = result or {}
+    outcome    = outcome_of(result)
+    watch_name = _txt(result.get("watch_name"), "Unknown Watch")
+    timestamp  = _ts(result)
 
     # Escape HTML special chars in user-supplied strings
     def _esc(s: str) -> str:
@@ -551,20 +702,20 @@ def build_telegram_message(result: dict) -> str:
                 .replace("<", "&lt;")
                 .replace(">", "&gt;"))
 
-    if status == "success":
+    if outcome == "success":
         icon  = "✅"
         lines = [
             f"{icon} <b>Backup OK</b> — {_esc(watch_name)}",
             "",
-            f"📁 Files: <code>{result.get('files_copied', 0)}</code>",
-            f"💾 Size: <code>{_esc(result.get('total_size', '0 B'))}</code>",
-            f"⏱ Duration: <code>{result.get('duration_s', 0):.1f}s</code>",
+            f"📁 Files: <code>{_esc(_txt(result.get('files_copied'), '0'))}</code>",
+            f"💾 Size: <code>{_esc(_txt(result.get('total_size'), '0 B'))}</code>",
+            f"⏱ Duration: <code>{_secs(result):.1f}s</code>",
             f"🕐 Time: <code>{_esc(timestamp)}</code>",
         ]
-        failed = result.get("failed_files", [])
+        failed = _as_list(result.get("failed_files"))
         if failed:
             lines.append(f"\n⚠ <b>{len(failed)} file(s) could not be copied</b>")
-    elif status == "cancelled":
+    elif outcome == "cancelled":
         icon  = "⏹"
         lines = [
             f"{icon} <b>Backup Cancelled</b> — {_esc(watch_name)}",
@@ -572,7 +723,8 @@ def build_telegram_message(result: dict) -> str:
         ]
     else:
         icon  = "❌"
-        error = _esc(result.get("error") or "Unknown error")
+        # Telegram rejects messages over 4096 chars: a long error dropped the alert.
+        error = _esc(str(result.get("error") or "Unknown error")[:1500])
         lines = [
             f"{icon} <b>Backup FAILED</b> — {_esc(watch_name)}",
             "",
@@ -592,16 +744,13 @@ def dispatch_telegram(cfg: dict, result: dict):
     if not tc.get("enabled", False):
         return
 
-    success = result.get("status") == "success"
-    should_notify = (
-        (success     and tc.get("notify_on_success", False)) or
-        (not success and tc.get("notify_on_failure", True))
-    )
-    if not should_notify:
+    if not should_notify(tc, result):
         return
 
     text   = build_telegram_message(result)
-    res    = send_telegram_notification(tc, text)
+    # build_telegram_message() produces HTML; a hand-edited MarkdownV2 parse_mode
+    # made Telegram reject every message ("can't parse entities").
+    res    = send_telegram_notification(dict(tc, parse_mode="HTML"), text)
     if not res["ok"]:
         logger.warning(f"[telegram] Notification failed: {res['error']}")
 
@@ -611,8 +760,10 @@ def test_telegram(telegram_config: dict) -> dict:
     Send a test message via Telegram to verify bot_token and chat_id.
     Returns { ok, status, error }.
     """
+    # The text is HTML; a configured MarkdownV2 parse_mode made the test fail
+    # while real notifications (dispatch_telegram forces HTML) worked.
     return send_telegram_notification(
-        telegram_config,
+        dict(telegram_config, parse_mode="HTML"),
         text="✅ <b>BackupSys — Telegram test</b>\n\nIf you see this, your Telegram bot notifications are working!",
     )
 
@@ -710,26 +861,27 @@ def build_pushover_notification(result: dict) -> tuple:
     """
     Build (title, message, priority) for a Pushover push from a backup result dict.
     """
-    status     = result.get("status", "unknown")
-    watch_name = result.get("watch_name", "Unknown Watch")
-    timestamp  = result.get("timestamp", "")[:19].replace("T", " ")
+    result     = result or {}
+    outcome    = outcome_of(result)
+    watch_name = _txt(result.get("watch_name"), "Unknown Watch")
+    timestamp  = _ts(result)
 
-    if status == "success":
+    if outcome == "success":
         title    = f"✅ Backup OK: {watch_name}"
         message  = (
-            f"Files: {result.get('files_copied', 0)}  ·  "
-            f"Size: {result.get('total_size', '0 B')}  ·  "
-            f"Duration: {result.get('duration_s', 0):.1f}s\n"
+            f"Files: {_txt(result.get('files_copied'), '0')}  ·  "
+            f"Size: {_txt(result.get('total_size'), '0 B')}  ·  "
+            f"Duration: {_secs(result):.1f}s\n"
             f"Time: {timestamp}"
         )
         priority = 0
-    elif status == "cancelled":
+    elif outcome == "cancelled":
         title    = f"⏹ Backup Cancelled: {watch_name}"
         message  = f"Backup was cancelled by the user.\nTime: {timestamp}"
         priority = -1
     else:
-        error    = result.get("error") or "Unknown error"
-        title    = f"❌ Backup FAILED: {watch_name}"
+        error    = str(result.get("error") or "Unknown error")[:800]  # Pushover caps message at 1024
+        title    = f"❌ Backup FAILED: {watch_name}"[:250]
         message  = f"Error: {error}\nTime: {timestamp}"
         priority = 1   # high — shows above the fold on iOS/Android
 
@@ -745,17 +897,19 @@ def dispatch_pushover(cfg: dict, result: dict):
     if not pc.get("enabled", False):
         return
 
-    success = result.get("status") == "success"
-    should_notify = (
-        (success     and pc.get("notify_on_success", False)) or
-        (not success and pc.get("notify_on_failure", True))
-    )
-    if not should_notify:
+    if not should_notify(pc, result):
         return
 
     title, message, priority = build_pushover_notification(result)
-    # Allow config to override priority
-    priority = int(pc.get("priority", priority))
+    # The configured priority only applies to success / cancelled messages.
+    # Failures keep the "high" priority chosen by build_pushover_notification():
+    # with the default config priority (0) the unconditional override demoted
+    # every failure alert to normal priority.  (dispatch_ntfy behaves the same.)
+    if outcome_of(result) != "failed":
+        try:
+            priority = int(pc.get("priority", priority))
+        except (TypeError, ValueError):
+            pass
     res = send_pushover_notification(pc, title, message, priority=priority)
     if not res["ok"]:
         logger.warning(f"[pushover] Notification failed: {res['error']}")

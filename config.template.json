@@ -86,14 +86,6 @@
     "token": "",
     "verify_ssl": true
   },
-  "dest_webdav": {
-    "url": "",
-    "username": "",
-    "__password_note": "Store via Settings UI (OS keyring) or use an environment variable \u2014 never paste passwords here",
-    "webdav_root": "",
-    "remote_path": "",
-    "verify_ssl": true
-  },
   "dest_rclone": {
     "__note": "Set dest_type to 'rclone'. Run 'rclone config' to create a named remote, then set 'remote' to the name shown by 'rclone listremotes'.",
     "remote": "",

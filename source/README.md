@@ -46,7 +46,7 @@ Output: `dist/BackupSystem/BackupSystem.exe` — copy the entire `dist/BackupSys
 | File | Purpose |
 |------|---------|
 | `desktop_app.py` | PyQt6 tray app — UI, scheduler, backup worker threads |
-| `backup_engine.py` | Core backup logic — snapshot, diff, copy, encrypt, compress, restore, validate |
+| `backup_engine.py` | Core backup logic — snapshot, diff, copy, encrypt, compress, and validate |
 | `config_manager.py` | Load/save `config.json`, watch CRUD, snapshot & queue persistence |
 | `watcher.py` | File-system watching via watchdog (polling fallback for network shares) |
 | `transport_utils.py` | Remote upload helpers — SFTP, FTP/FTPS, SMB, HTTPS, WebDAV/Nextcloud/ownCloud, rclone; upload + download for all destinations |
@@ -368,11 +368,9 @@ python backupsys_cli.py history --limit 20
 python backupsys_cli.py validate --watch "My Documents"
 python backupsys_cli.py validate --all
 
-# Restore the latest backup to a folder
-python backupsys_cli.py restore --watch "My Documents" --target C:\Restored
-python backupsys_cli.py restore --watch "My Documents" --target C:\Restored --backup-id bk_abc123
-python backupsys_cli.py restore --watch "My Documents" --target C:\Restored --full-chain
-python backupsys_cli.py restore --watch "My Documents" --target C:\Restored --no-overwrite
+# Validate the latest backup for a watch
+python backupsys_cli.py validate --watch "My Documents"
+python backupsys_cli.py validate --all
 
 # Generate a new encryption key
 python backupsys_cli.py keygen
@@ -458,9 +456,9 @@ python -c "from backup_engine import generate_encryption_key; print(generate_enc
 
 ---
 
-## Restore
+## Backup verification
 
-From the backup history UI, select a backup and click **Restore**. For incremental backups, use **Restore Full Chain** to replay all snapshots in order up to a chosen point in time.
+From the backup history UI or CLI, validate the latest snapshot to confirm the archive is complete and the manifest matches the stored files.
 
 ## Running Tests
 
@@ -540,21 +538,13 @@ If you suspect an encryption key has been compromised, rotate it without reinsta
 python backupsys_cli.py rotate-key --backup-dir /path/to/affected/backup/dir
 ```
 
-This re-encrypts every `.enc` file in the directory with a new key and updates the manifest. Keep a safe copy of both keys until you have verified that the rotated backups restore correctly. The `rotate_encryption_key()` function is also importable from `backup_engine.py` for scripted rotation.
+This re-encrypts every `.enc` file in the directory with a new key and updates the manifest. Keep a safe copy of both keys until you have verified that the rotated backups remain usable. The `rotate_encryption_key()` function is also importable from `backup_engine.py` for scripted rotation.
 
 ## Known Limitations
 
-### Server-side restore is not implemented
+### API file access
 
-`POST /restore` returns HTTP 501 in this version.  Server-side (headless) restore is **not yet available** from the API.
-
-**Restore still works** via the desktop app and CLI — these enumerate files with `GET /manifest?backup_dir=<dir>`, download each one with `GET /files/<path>`, and reconstruct the backup locally.  From the CLI:
-
-```bash
-python backupsys_cli.py restore --watch "My Documents" --target C:\Restored
-```
-
-A future release will add a proper `POST /restore` endpoint that queues a restore command for the desktop agent, enabling fully headless / remote-triggered restores.  See the comment block above the `/restore` route in `backupsys_api.py` for the planned contract.
+The API provides backup file listing and download endpoints for client-side archive retrieval. These endpoints are used for browsing, validation, and local reconstruction workflows, but this project is intentionally oriented around backup creation and integrity checks rather than recovery actions.
 
 ### In-process rate limiter is single-worker only
 

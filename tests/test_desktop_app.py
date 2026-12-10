@@ -6,7 +6,6 @@ Covers:
   - Scheduling: backup-window logic, metered-connection guard, quota enforcement
   - Integrity check: trigger, scheduler-absent path, _on_integrity_result, _on_integrity_run_finished
   - HistoryWindow: construction and CSV export
-  - Restore chain: _resolve_restore_destination branching
   - Theme helpers (extending existing coverage)
   - Transport free-space helpers
   - API management endpoint helpers (db schema, command queue)
@@ -37,20 +36,20 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 # Heavy Qt / GUI import is guarded: we patch the Qt layer out so tests run in CI
-# environments that have no display.  Modules that import PyQt5 at the top level
+# environments that have no display.  Modules that import PyQt6 at the top level
 # are wrapped before import.
 _QT_MOCKS: dict[str, MagicMock] = {}
 
 for _mod in [
-    "PyQt5", "PyQt5.QtWidgets", "PyQt5.QtCore", "PyQt5.QtGui",
-    "PyQt5.QtNetwork",
+    "PyQt6", "PyQt6.QtWidgets", "PyQt6.QtCore", "PyQt6.QtGui",
+    "PyQt6.QtNetwork",
 ]:
     _m = MagicMock()
     sys.modules[_mod] = _m
     _QT_MOCKS[_mod] = _m
 
 # Provide realistic stand-ins for the Qt symbols desktop_app uses at module scope
-_QtCore = sys.modules["PyQt5.QtCore"]
+_QtCore = sys.modules["PyQt6.QtCore"]
 _QtCore.Qt.Checked = 2
 _QtCore.Qt.Unchecked = 0
 _QtCore.Qt.UserRole = 256
@@ -60,9 +59,10 @@ _QtCore.QSettings = MagicMock()
 _QtCore.pyqtSignal = lambda *a, **kw: MagicMock()
 _QtCore.QThread = object  # BackupWorker extends this; make it a plain object
 
-_QtWidgets = sys.modules["PyQt5.QtWidgets"]
+_QtWidgets = sys.modules["PyQt6.QtWidgets"]
 _QtWidgets.QApplication = MagicMock()
 _QtWidgets.QDialog = object
+_QtWidgets.QMainWindow = type("QMainWindow", (object,), {})  # MainWindow subclasses it; must be a real class
 _QtWidgets.QMessageBox.information = MagicMock()
 _QtWidgets.QMessageBox.critical = MagicMock()
 _QtWidgets.QMessageBox.warning = MagicMock()
@@ -81,7 +81,12 @@ for _dep in ["paramiko", "cryptography",
              "win32api", "win32con", "win32gui",
              "winreg", "pystray", "PIL", "PIL.Image"]:
     if _dep not in sys.modules:
-        sys.modules[_dep] = MagicMock()
+        # Prefer the REAL package when it is installed: an unconditional stub
+        # leaked a MagicMock "paramiko" into every test collected afterwards.
+        try:
+            __import__(_dep)
+        except Exception:
+            sys.modules[_dep] = MagicMock()
 
 import desktop_app as da  # noqa: E402 — after mocks
 
@@ -620,51 +625,6 @@ class TestHistoryWindowData:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# 11. Restore destination resolution logic
-# ══════════════════════════════════════════════════════════════════════════════
-
-class TestResolveRestoreDestination:
-    """Test the branching in _resolve_restore_destination without real network calls."""
-
-    # Replicate the routing logic as a pure function for isolated testing
-    _REMOTE_TYPES = {"sftp", "ftps", "ftp", "webdav", "https", "rclone", "cloud"}
-
-    def _resolve(self, global_dest_type: str,
-                 per_watch_dests: list,
-                 local_path_exists: bool = True) -> str:
-        """Return 'global_remote', 'per_watch_remote', 'local', or 'no_dests'."""
-        if global_dest_type in self._REMOTE_TYPES:
-            return "global_remote"
-        remote_dests = [d for d in per_watch_dests
-                        if d.get("dest_type", "local") in self._REMOTE_TYPES]
-        if remote_dests:
-            return "per_watch_remote"
-        if local_path_exists:
-            return "local"
-        return "no_dests"
-
-    def test_global_sftp_returns_global_remote(self):
-        assert self._resolve("sftp", []) == "global_remote"
-
-    def test_global_local_with_sftp_watch_returns_per_watch(self):
-        dests = [{"dest_type": "sftp", "config": {"host": "h"}}]
-        assert self._resolve("local", dests) == "per_watch_remote"
-
-    def test_global_local_no_remote_dests_returns_local(self):
-        assert self._resolve("local", []) == "local"
-
-    def test_no_local_path_returns_no_dests(self):
-        assert self._resolve("local", [], local_path_exists=False) == "no_dests"
-
-    def test_all_remote_types_recognized(self):
-        for rt in self._REMOTE_TYPES:
-            assert self._resolve(rt, []) == "global_remote"
-
-    def test_cloud_is_remote_type(self):
-        assert self._resolve("cloud", []) == "global_remote"
-
-
-# ══════════════════════════════════════════════════════════════════════════════
 # 12. transport_utils.check_remote_free_space — unit tests
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -726,22 +686,6 @@ class TestCheckRemoteFreeSpace:
         assert result["ok"] is False
         assert "insufficient" in result["error"].lower()
 
-
-    def test_webdav_quota_not_supported_returns_skipped(self):
-        """Server that doesn't return quota-available-bytes → ok=True, skipped."""
-        import urllib.error
-        mock_resp = Mock()
-        mock_resp.read.return_value = b"<D:multistatus></D:multistatus>"
-        mock_resp.__enter__ = lambda s: s
-        mock_resp.__exit__ = Mock(return_value=False)
-        mock_resp.status = 207
-
-        with patch("urllib.request.urlopen", return_value=mock_resp):
-            result = self.fn("webdav",
-                             {"dest_webdav": {"url": "https://dav.example.com",
-                                              "username": "u", "password": "p"}},
-                             1024)
-        assert result["ok"] is True
 
     def test_result_always_has_required_keys(self):
         result = self.fn("https", {}, 0)
@@ -2546,3 +2490,89 @@ class TestVetoFallbackBurstPatch:
         assert genuine_2["editor_ip"] == self.OWN_IP, (
             f"genuine_2 was incorrectly patched: {genuine_2!r}"
         )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Periodic full scan: the changed-files fast path must not run forever
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestPeriodicFullScanDispatch:
+    """_backup_single hands the watcher's changed paths to BackupWorker only
+    while the last successful full scan is recent (watcher.full_scan_due)."""
+
+    class _Stop(Exception):
+        pass
+
+    @staticmethod
+    def _dispatch(mgr, cfg, triggered_by="auto"):
+        import watcher as _w
+        seen = {}
+
+        def _fake_worker(watch, cfg_, triggered_by="manual", changed_paths=None):
+            seen["changed_paths"] = changed_paths
+            raise TestPeriodicFullScanDispatch._Stop()
+
+        fake = SimpleNamespace(
+            _workers={}, _backup_pending=[], _cards={},
+            _user_cancelled_watches=set(), _skipped_notified={},
+            _backup_pending_tokens={}, _watcher_mgr=mgr, cfg=cfg,
+        )
+        with patch.object(da, "BackupWorker", _fake_worker), \
+                pytest.raises(TestPeriodicFullScanDispatch._Stop):
+            da.MainWindow._backup_single(fake, _make_watch(id="w1"), triggered_by)
+        return seen["changed_paths"], fake
+
+    @pytest.fixture
+    def mgr(self):
+        import watcher as _w
+        for d in (_w._pending, _w._inflight):
+            d.clear()
+        _w._pending_overflow.clear()
+        m = _w.WatcherManager()
+        yield m
+        for d in (_w._pending, _w._inflight):
+            d.clear()
+        _w._pending_overflow.clear()
+
+    @staticmethod
+    def _queue(path="/src/a.txt"):
+        import watcher as _w
+        with _w._lock:
+            _w._pending.setdefault("w1", []).append({"type": "modified", "path": path})
+
+    def test_first_auto_backup_after_start_scans_everything(self, mgr):
+        self._queue()
+        paths, _ = self._dispatch(mgr, {})
+        assert paths is None
+
+    def test_fast_path_used_after_a_recent_successful_full_scan(self, mgr):
+        token, _r, _o = mgr.begin_backup("w1")
+        mgr.note_scan_mode("w1", token, full=True)
+        mgr.commit_backup("w1", token)
+        self._queue()
+        paths, _ = self._dispatch(mgr, {})
+        assert paths == ["/src/a.txt"]
+
+    def test_fast_path_run_is_not_recorded_as_a_full_scan(self, mgr):
+        token, _r, _o = mgr.begin_backup("w1")
+        mgr.note_scan_mode("w1", token, full=True)
+        mgr.commit_backup("w1", token)
+        self._queue()
+        _, fake = self._dispatch(mgr, {})
+        assert fake._backup_pending_tokens["w1"] not in mgr._full_scan_tokens
+
+    def test_full_scan_run_is_recorded_for_commit(self, mgr):
+        self._queue()
+        _, fake = self._dispatch(mgr, {})
+        assert fake._backup_pending_tokens["w1"] in mgr._full_scan_tokens
+
+    def test_manual_backup_counts_as_a_full_scan(self, mgr):
+        self._queue()
+        paths, fake = self._dispatch(mgr, {}, triggered_by="manual")
+        assert paths is None
+        assert fake._backup_pending_tokens["w1"] in mgr._full_scan_tokens
+
+    def test_interval_zero_disables_the_safety_net(self, mgr):
+        self._queue()
+        paths, _ = self._dispatch(mgr, {"full_scan_interval_hours": 0})
+        assert paths == ["/src/a.txt"]
